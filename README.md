@@ -1,8 +1,8 @@
-# COLE V1.0 — Automated Job Discovery & Resume Matching
+# Career Opportunity ETL (COETL) — V1.0
 
-**A self-hosted, multi-source job discovery and evaluation system built with n8n.**
+**Automated job discovery, AI-assisted candidate matching and opportunity management.**
 
-COLE collects technical job opportunities, normalizes heterogeneous postings, evaluates employment feasibility, scores candidate suitability using a resilient multi-model LLM pipeline, and delivers new opportunities to Baserow for human review.
+COETL collects technical job opportunities, normalizes heterogeneous postings, evaluates employment feasibility, scores candidate suitability using a resilient multi-model LLM pipeline, and delivers new opportunities to Baserow for human review.
 
 The project was developed for an early-career Canadian computer science graduate seeking data-driven technical employment. It supports Canadian relocation and explicitly eligible international remote work, with particular attention to operating from mainland China and keeping recurring API costs low.
 
@@ -16,7 +16,7 @@ The project was developed for an early-career Canadian computer science graduate
 - Identify realistic stretch opportunities and flag uncertainties for human review.
 - Prevent repeated scoring and delivery of previously processed jobs.
 - Tolerate malformed LLM responses, provider outages and rate limits through sequential model failover.
-- Keep the candidate in control of application decisions. COLE does not submit applications or automatically generate cover letters.
+- Keep the candidate in control of application decisions. COETL does not submit applications or automatically generate cover letters.
 
 ## Architecture
 
@@ -57,15 +57,15 @@ The dotted connections represent audit dependencies and rejection handling, rath
 
 | Component | Responsibility | Schedule / capacity |
 |---|---|---|
-| **COLE V1.0** (formerly Resume Match) | Discovery, normalization, filtering, scoring, routing and ATS queue acknowledgment | Every 3 days |
-| **ATS discovery and queue** | Collect and stage employer ATS listings for evaluation | Separate discovery and ingestion; COLE reads up to 200 pending rows per run |
+| **COETL V1.0** | Discovery, normalization, filtering, scoring, routing and ATS queue acknowledgment | Every 3 days |
+| **ATS discovery and queue** | Collect and stage employer ATS listings for evaluation | Separate discovery and ingestion; COETL reads up to 200 pending rows per run |
 | **Baserow Delivery** | Transfer newly recorded Apply and Consider opportunities to the review database | Hourly |
 
 Separating discovery, scoring and delivery reduces API pressure and allows Baserow synchronization to run without repeating job searches or LLM calls.
 
 ## Job discovery
 
-COLE combines several ingestion strategies because employer platforms differ in their APIs, rendering behavior and access restrictions.
+COETL combines several ingestion strategies because employer platforms differ in their APIs, rendering behavior and access restrictions.
 
 | Source | Purpose |
 |---|---|
@@ -161,7 +161,7 @@ These rules reduce scoring cost. They are still heuristic filters and can miss r
 
 ## Multi-provider LLM scoring
 
-COLE uses a sequential fallback chain instead of depending on a single inference service. Gemini was retired from the active workflow because it was not reliable in the deployment environment.
+COETL uses a sequential fallback chain instead of depending on a single inference service. Gemini was retired from the active workflow because it was not reliable in the deployment environment.
 
 | Order | Model | Provider |
 |---:|---|---|
@@ -263,7 +263,7 @@ The tests demonstrate complete batch consolidation, successful model failover, d
 
 ## Running or adapting the project
 
-This is a self-hosted, candidate-configured automation project. A fresh deployment requires its own credentials and table mappings.
+The [public main workflow export](COETL%20V1.0.public.json) preserves all 187 workflow nodes and their connections. It contains an illustrative candidate profile and is inactive by default. A fresh deployment requires credentials, data-table mappings and Browserless infrastructure. The separate ATS discovery and Baserow Delivery workflows must be configured or imported separately; they are not included in the main workflow export.
 
 1. Set up n8n and Baserow and import the relevant workflow exports if available.
 2. Create or map the internal Data Tables and Baserow destination columns.
@@ -287,7 +287,7 @@ The current scoring schedule is every three days; the independent delivery workf
 | Search experiments | Tested Google Programmable Search, Azure Bing and SerpAPI web search. API availability, cost and search quality favored structured Google Jobs. |
 | Employer ingestion | Early generic ATS scraping struggled with rendering and inconsistent endpoints; source-specific integrations and a persistent queue made employer discovery practical. |
 | Batch scoring | Replaced per-job inference with batched requests to reduce rate-limit pressure. Replaced recurring resume analysis with a static profile. |
-| COLE V1.0 | Removed active Gemini and Google Sheets dependencies; introduced multi-model validation and failover, persistent outcome tables, ATS reconciliation, deterministic score routing and independent Baserow delivery. |
+| COETL V1.0 | Removed active Gemini and Google Sheets dependencies; introduced multi-model validation and failover, persistent outcome tables, ATS reconciliation, deterministic score routing and independent Baserow delivery. |
 
 ## Known limitations and roadmap
 
