@@ -216,4 +216,7 @@ The public exports exclude production data and credentials. The Docker reference
 
 ## License
 
-This repository is publicly visible. A project reuse license has not yet been selected. Third-party platforms, data and APIs remain subject to their respective terms.
+COETL is released under the [MIT License](LICENSE).
+
+Third-party platforms, services, APIs and data remain
+subject to their respective licences and terms of service.
