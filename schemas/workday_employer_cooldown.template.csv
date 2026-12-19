@@ -1,0 +1,1 @@
+tenant,company,last_attempt,last_success,status,http_status,retry_after,cooldown_until,restriction_reason,consecutive_failures
