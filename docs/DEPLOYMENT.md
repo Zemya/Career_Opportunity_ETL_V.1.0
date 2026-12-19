@@ -59,7 +59,8 @@ Create credentials in n8n's credential manager. Select them explicitly after imp
 | --- | --- |
 | SerpAPI | Query Auth, parameter `api_key`; assign to SA HTTP in the core workflow. |
 | Browserless | Query Auth, parameter `token`; value equals the private `BROWSERLESS_TOKEN` in .env. Assign to Listings HTTP and Detail Request. |
-| ModelScope | OpenAI-compatible API credential, using the provider's applicable base URL. Review the model IDs and configure each chat model node; API quotas and availability can change. |
+| ModelScope | OpenAI-compatible API credential with the provider's endpoint; assign to OpenAI Chat Model1, Model2 and Model3 (Qwen). |
+| Zhipu GLM | Separate OpenAI-compatible credential with the provider's applicable endpoint; assign to OpenAI Chat Model (GLM fallback). Review model availability and API quotas for both providers. |
 | Baserow | Baserow Token credential for your own instance; select your Job Opportunities table on the delivery nodes. |
 
 The Workday integration uses the internal URL `http://browserless:3000/function` with POST requests and JSON function payloads. Keep the service name `browserless` or update both nodes together. Do not add the token directly to exported URLs.
