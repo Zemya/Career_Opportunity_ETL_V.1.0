@@ -1,0 +1,47 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+
+# Private candidate information
+private/
+candidate_profile.json
+*Resume*.pdf
+*resume*.pdf
+
+# Production data
+data/
+exports/
+*.csv
+!schemas/*.template.csv
+
+# n8n runtime data
+.n8n/
+n8n_data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Database backups
+backups/
+*.bak
+*.tar
+*.tar.gz
+
+# Unsanitized workflow exports
+workflows/**/*.json
+!workflows/**/*.public.json
+
+# Execution logs
+logs/
+*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Editor configuration
+.vscode/
+.idea/
