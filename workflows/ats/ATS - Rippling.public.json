@@ -1,0 +1,857 @@
+{
+  "name": "ATS - Rippling",
+  "nodes": [
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Employer ATS Registry"
+        },
+        "returnAll": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        16,
+        -48
+      ],
+      "id": "fdde3b58-f162-4873-b38d-c91bc95e47af",
+      "name": "Get Employers"
+    },
+    {
+      "parameters": {
+        "jsCode": "const employers = $input.all().map(item => item.json);\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction countBy(rows, field) {\n  const counts = new Map();\n\n  for (const row of rows) {\n    const key = clean(row[field]) || 'UNSPECIFIED';\n\n    counts.set(key, (counts.get(key) || 0) + 1);\n  }\n\n  return Object.fromEntries(\n    [...counts.entries()]\n      .sort((a, b) => b[1] - a[1])\n  );\n}\n\nfunction isActive(value) {\n  return ['true', '1', 'yes'].includes(\n    clean(value).toLowerCase()\n  );\n}\n\nfunction validUrl(value) {\n  return /^https?:\\/\\/[^\\s/]+/i.test(clean(value));\n}\n\nconst activeEmployers = employers.filter(row =>\n  isActive(row.active)\n);\n\nconst seenKeys = new Set();\nconst duplicateKeys = new Set();\n\nfor (const row of employers) {\n  const key = clean(row.employer_key);\n\n  if (!key) continue;\n\n  if (seenKeys.has(key)) {\n    duplicateKeys.add(key);\n  }\n\n  seenKeys.add(key);\n}\n\nconst summary = {\n  total_employers: employers.length,\n\n  unique_employer_keys: seenKeys.size,\n\n  duplicate_employer_keys: [...duplicateKeys],\n\n  missing_employer_key: employers.filter(row =>\n    !clean(row.employer_key)\n  ).length,\n\n  active_employers: activeEmployers.length,\n\n  inactive_or_unspecified: employers.length -\n    activeEmployers.length,\n\n  profile_checked: employers.filter(row =>\n    clean(row.profile_checked_at)\n  ).length,\n\n  website_available: employers.filter(row =>\n    validUrl(row.website)\n  ).length,\n\n  careers_url_available: employers.filter(row =>\n    validUrl(row.careers_url)\n  ).length,\n\n  board_token_available: employers.filter(row =>\n    clean(row.board_token)\n  ).length,\n\n  api_url_available: employers.filter(row =>\n    validUrl(row.api_url)\n  ).length,\n\n  employers_with_failures: employers.filter(row =>\n    Number(row.consecutive_failures || 0) > 0\n  ).length,\n\n  ats_distribution: countBy(employers, 'ats_type'),\n\n  active_ats_distribution: countBy(\n    activeEmployers,\n    'ats_type'\n  ),\n\n  integration_status: countBy(\n    employers,\n    'integration_status'\n  ),\n\n  provincial_distribution: countBy(\n    employers,\n    'province'\n  ),\n\n  industry_distribution: countBy(\n    employers,\n    'industry'\n  ),\n\n  priority_distribution: countBy(\n    employers,\n    'priority'\n  ),\n\n  hiring_signals: countBy(\n    employers,\n    'hiring_signal'\n  )\n};\n\nconsole.log(\n  '=== EMPLOYER REGISTRY AUDIT ===',\n  JSON.stringify(summary, null, 2)\n);\n\nreturn [{ json: summary }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        176,
+        -112
+      ],
+      "id": "e6027e41-3f9e-4609-9352-73f2cc7cd68c",
+      "name": "Registry Audit"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\n\nconst CONFIG = {\n  ats_type: 'Rippling',\n  batch_size: 10,\n  success_cooldown_hours: 24,\n  failure_base_hours: 1,\n  failure_max_hours: 24,\n  page_size: 1000\n};\n\nconst now = Date.now();\n\nconst stats = {\n  registry_rows: items.length,\n  platform_employers: 0,\n  inactive: 0,\n  missing_employer_key: 0,\n  invalid_board_tokens: 0,\n  token_conflicts: 0,\n  cooldown: 0,\n  duplicate_boards: 0,\n  eligible: 0,\n  selected: 0\n};\n\nconst candidates = [];\nconst seen = new Set();\n\n// ======================================================\n// 1. HELPERS\n// ======================================================\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction isTrue(value) {\n  return value === true ||\n    /^(true|1|yes)$/i.test(clean(value));\n}\n\nfunction validToken(value) {\n  return /^[a-z0-9][a-z0-9._-]{0,126}$/i.test(value) &&\n    !/^(www|ats|api|jobs|careers|platform|internal)$/i.test(value);\n}\n\nfunction extractToken(value) {\n  const url = clean(value);\n\n  const patterns = [\n    /^https?:\\/\\/ats\\.rippling\\.com\\/([^/?#]+)/i,\n\n    /^https?:\\/\\/api\\.rippling\\.com\\/platform\\/api\\/ats\\/v[12]\\/board\\/([^/?#]+)/i,\n\n    /^https?:\\/\\/ats\\.rippling\\.com\\/api\\/v[12]\\/board\\/([^/?#]+)/i\n  ];\n\n  for (const pattern of patterns) {\n    const match = url.match(pattern);\n\n    if (match && validToken(match[1])) {\n      // Rippling board tokens can be case-sensitive.\n      return match[1];\n    }\n  }\n\n  return '';\n}\n\nfunction checkedTime(value) {\n  const time = Date.parse(value || '');\n\n  return Number.isFinite(time) ? time : 0;\n}\n\nfunction priority(value) {\n  const number = Number(value);\n\n  return Number.isFinite(number) && number > 0\n    ? number\n    : 99;\n}\n\n// ======================================================\n// 2. SCREEN REGISTRY EMPLOYERS\n// ======================================================\n\nfor (let i = 0; i < items.length; i++) {\n  const row = items[i].json || {};\n\n  if (\n    clean(row.ats_type).toLowerCase() !==\n    CONFIG.ats_type.toLowerCase()\n  ) {\n    continue;\n  }\n\n  stats.platform_employers++;\n\n  if (!isTrue(row.active)) {\n    stats.inactive++;\n    continue;\n  }\n\n  const employerKey = clean(row.employer_key);\n\n  if (!employerKey) {\n    stats.missing_employer_key++;\n    continue;\n  }\n\n  const storedToken = clean(row.board_token);\n\n  const careersToken = extractToken(row.careers_url);\n  const apiToken = extractToken(row.api_url);\n\n  const token =\n    careersToken ||\n    apiToken ||\n    (validToken(storedToken) ? storedToken : '');\n\n  if (!validToken(token)) {\n    stats.invalid_board_tokens++;\n    continue;\n  }\n\n  const tokenValues = [\n    careersToken,\n    apiToken,\n    validToken(storedToken) ? storedToken : ''\n  ].filter(Boolean);\n\n  if (new Set(tokenValues).size > 1) {\n    stats.token_conflicts++;\n\n    console.log(\n      'RIPPLING TOKEN CONFLICT',\n      JSON.stringify({\n        company: row.company,\n        stored_token: storedToken,\n        careers_token: careersToken,\n        api_token: apiToken,\n        selected_token: token\n      })\n    );\n  }\n\n  const failures = Math.max(\n    0,\n    Math.floor(Number(row.consecutive_failures) || 0)\n  );\n\n  const lastChecked = checkedTime(row.last_checked);\n\n  const cooldownHours = failures > 0\n    ? Math.min(\n        CONFIG.failure_max_hours,\n        CONFIG.failure_base_hours *\n          Math.pow(2, Math.min(failures - 1, 10))\n      )\n    : CONFIG.success_cooldown_hours;\n\n  if (\n    lastChecked &&\n    now - lastChecked < cooldownHours * 3600000\n  ) {\n    stats.cooldown++;\n    continue;\n  }\n\n  const encodedToken = encodeURIComponent(token);\n\n  const apiUrl =\n    `https://api.rippling.com/platform/api/ats/v2/board/${encodedToken}/jobs` +\n    `?groupJobsByLocation=true&page=0&pageSize=${CONFIG.page_size}`;\n\n  const detailBaseUrl =\n    `https://api.rippling.com/platform/api/ats/v1/board/${encodedToken}/jobs`;\n\n  candidates.push({\n    json: {\n      registry_id: row.id,\n      employer_key: employerKey,\n      company: clean(row.company),\n      website: clean(row.website),\n\n      careers_url:\n        clean(row.careers_url) ||\n        `https://ats.rippling.com/${encodedToken}/jobs`,\n\n      industry: clean(row.industry),\n      city: clean(row.city),\n      province: clean(row.province),\n\n      priority: priority(row.priority),\n      preferred_region: isTrue(row.preferred_region),\n      hiring_signal: clean(row.hiring_signal),\n\n      ats_type: 'Rippling',\n      board_token: token,\n\n      api_url: apiUrl,\n      detail_base_url: detailBaseUrl,\n\n      integration_status: clean(row.integration_status),\n      last_checked: row.last_checked || null,\n      consecutive_failures: failures,\n\n      source: 'Employer ATS Registry'\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n}\n\n// ======================================================\n// 3. PRIORITIZE EMPLOYERS\n// ======================================================\n\ncandidates.sort((a, b) => {\n  const x = a.json;\n  const y = b.json;\n\n  return (\n    checkedTime(x.last_checked) -\n      checkedTime(y.last_checked) ||\n\n    x.priority - y.priority ||\n\n    Number(y.hiring_signal === 'roles_advertised') -\n      Number(x.hiring_signal === 'roles_advertised') ||\n\n    Number(y.preferred_region) -\n      Number(x.preferred_region) ||\n\n    x.company.localeCompare(y.company)\n  );\n});\n\n// ======================================================\n// 4. DEDUPLICATE EMPLOYER BOARDS\n// ======================================================\n\nconst eligible = [];\n\nfor (const candidate of candidates) {\n  const key = candidate.json.board_token;\n\n  if (seen.has(key)) {\n    stats.duplicate_boards++;\n    continue;\n  }\n\n  seen.add(key);\n  eligible.push(candidate);\n}\n\nstats.eligible = eligible.length;\n\n// ======================================================\n// 5. SELECT BATCH\n// ======================================================\n\nconst output = eligible.slice(0, CONFIG.batch_size);\n\nstats.selected = output.length;\n\nconsole.log(\n  '=== RIPPLING ATS QUEUE ===',\n  JSON.stringify(stats, null, 2)\n);\n\nconsole.log(\n  '=== RIPPLING SELECTED EMPLOYERS ===',\n  JSON.stringify(\n    output.map(item => ({\n      company: item.json.company,\n      board_token: item.json.board_token,\n      api_url: item.json.api_url,\n      priority: item.json.priority\n    })),\n    null,\n    2\n  )\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        176,
+        32
+      ],
+      "id": "c0d6ca28-84bb-4b01-a5c3-45494298c111",
+      "name": "ATS Queue"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// ATS PRE-SCREEN\n// Reusable conservative screening for all ATS platforms.\n//\n// Purpose:\n// Reduce downstream execution volume before sending\n// normalized job records to Resume Match.\n//\n// Final eligibility and suitability decisions remain\n// the responsibility of Resume Match.\n// ======================================================\n\nconst items = $input.all();\n\n// ======================================================\n// 1. TITLE SCREENING PATTERNS\n// ======================================================\n\nconst EARLY_CAREER =\n  /\\b(?:junior|jr|associate|graduate|entry[- ]level|early careers?|new grad|trainee|intern(?:ship)?)\\b/i;\n\nconst SENIORITY =\n  /\\b(?:senior|sr|principal|staff|distinguished|director|vice president|vp|chief|head of|architect|manager|lead)\\b/i;\n\nconst TECHNICAL_EXCEPTION =\n  /\\btechnical account manager\\b/i;\n\nconst TECHNICAL_SIGNAL =\n  /\\b(?:software|developer|programmer|engineer(?:ing)?|data|analytics|analyst|database|sql|business intelligence|technical|systems?|application|implementation|integration|qa|quality assurance|test(?:er|ing)?|devops|product owner|gis|geospatial|information technology|it support|it analyst|cybersecurity|security|support|platform|cloud|reporting|automation|scientist|consultant)\\b/i;\n\nconst UNRELATED_CAREER =\n  /\\b(?:account executive|account manager|business development|sales development|sales representative|sales associate|customer success manager|client success manager|marketing|growth marketing|demand generation|brand design|recruiter|talent acquisition|human resources|accountant|bookkeeper|tax analyst|commercial counsel|legal operations|proposal writer|medical biller|financial planning|fp&a|finance manager)\\b/i;\n\n// ======================================================\n// 2. DIAGNOSTICS\n// ======================================================\n\nconst stats = {\n  received: items.length,\n\n  missing_title: 0,\n\n  rejected_seniority: 0,\n\n  rejected_unrelated: 0,\n\n  early_career_exceptions: 0,\n\n  technical_exceptions: 0,\n\n  retained_technical: 0,\n\n  retained_uncertain: 0,\n\n  retained_total: 0,\n\n  input_payload_characters: 0,\n\n  output_payload_characters: 0,\n\n  job_reduction_pct: 0,\n\n  payload_reduction_pct: 0\n};\n\nstats.input_payload_characters =\n  JSON.stringify(\n    items.map(item => item.json)\n  ).length;\n\nconst output = [];\n\nconst excluded = [];\n\n// ======================================================\n// 3. SCREEN NORMALIZED JOBS\n// ======================================================\n\nfor (let i = 0; i < items.length; i++) {\n\n  const job = items[i].json || {};\n\n  const title = String(job.title || '').trim();\n\n  if (!title) {\n    stats.missing_title++;\n    continue;\n  }\n\n  const earlyCareer =\n    EARLY_CAREER.test(title);\n\n  const seniority =\n    SENIORITY.test(title);\n\n  const technical =\n    TECHNICAL_SIGNAL.test(title);\n\n  const unrelated =\n    UNRELATED_CAREER.test(title);\n\n  const technicalException =\n    TECHNICAL_EXCEPTION.test(title);\n\n  // For technical account management roles,\n  // remove only the manager-related exception.\n  // Explicit seniority remains subject to screening.\n\n  const remainingSeniority = technicalException\n    ? SENIORITY.test(\n        title.replace(\n          TECHNICAL_EXCEPTION,\n          'Technical Support'\n        )\n      )\n    : seniority;\n\n  // --------------------------------------------------\n  // SENIORITY SCREEN\n  // --------------------------------------------------\n\n  if (remainingSeniority && !earlyCareer) {\n\n    stats.rejected_seniority++;\n\n    excluded.push({\n      company: job.company,\n      title,\n      reason: 'seniority'\n    });\n\n    continue;\n  }\n\n  if (earlyCareer && seniority) {\n    stats.early_career_exceptions++;\n  }\n\n  if (technicalException) {\n    stats.technical_exceptions++;\n  }\n\n  // --------------------------------------------------\n  // CLEARLY UNRELATED CAREERS\n  // --------------------------------------------------\n\n  // Preserve hybrid technical roles even when\n  // sales, marketing or account management\n  // terminology appears in the title.\n\n  if (\n    unrelated &&\n    !technical &&\n    !technicalException\n  ) {\n\n    stats.rejected_unrelated++;\n\n    excluded.push({\n      company: job.company,\n      title,\n      reason: 'unrelated_career'\n    });\n\n    continue;\n  }\n\n  // --------------------------------------------------\n  // RETAIN JOBS FOR DOWNSTREAM ASSESSMENT\n  // --------------------------------------------------\n\n  if (technical || technicalException) {\n    stats.retained_technical++;\n  } else {\n    stats.retained_uncertain++;\n  }\n\n  output.push({\n    json: {\n      ...job,\n\n      ats_prescreen_status: 'Passed',\n\n      ats_prescreen_match:\n        technical || technicalException\n          ? 'technical_signal'\n          : 'uncertain_review',\n\n      ats_prescreen_early_career: earlyCareer,\n\n      screening_stage: 'ats_prescreened'\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n}\n\n// ======================================================\n// 4. EXECUTION EFFICIENCY\n// ======================================================\n\nstats.retained_total = output.length;\n\nstats.output_payload_characters =\n  JSON.stringify(\n    output.map(item => item.json)\n  ).length;\n\nif (stats.received > 0) {\n\n  stats.job_reduction_pct = Number(\n    (\n      (stats.received - output.length) /\n      stats.received * 100\n    ).toFixed(2)\n  );\n}\n\nif (stats.input_payload_characters > 0) {\n\n  stats.payload_reduction_pct = Number(\n    (\n      (\n        stats.input_payload_characters -\n        stats.output_payload_characters\n      ) /\n      stats.input_payload_characters * 100\n    ).toFixed(2)\n  );\n}\n\n// ======================================================\n// 5. AUDIT LOGGING\n// ======================================================\n\nconsole.log(\n  '=== ATS PRE-SCREEN RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nconsole.log(\n  '=== ATS RETAINED JOBS ===',\n  JSON.stringify(\n    output.map(item => ({\n      company: item.json.company,\n      title: item.json.title,\n      location: item.json.location,\n      workplace: item.json.workplace_type,\n      salary: item.json.salary\n    })),\n    null,\n    2\n  )\n);\n\nconsole.log(\n  '=== ATS EXCLUDED TITLES ===',\n  JSON.stringify(excluded, null, 2)\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        848,
+        160
+      ],
+      "id": "1a406b22-d988-47a4-8fb9-6c5df061374e",
+      "name": "ATS Pre-Screen"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// PREPARE ATS JOB QUEUE\n// Prepare normalized jobs for persistent local storage.\n// ======================================================\n\nconst items = $input.all();\n\nconst output = [];\nconst seen = new Set();\n\nconst queuedAt = new Date().toISOString();\n\nconst stats = {\n  received: items.length,\n  invalid_jobs: 0,\n  duplicates_within_execution: 0,\n  prepared: 0,\n  payload_characters: 0\n};\n\nfor (let i = 0; i < items.length; i++) {\n\n  const job = items[i].json || {};\n\n  const title = String(job.title || '').trim();\n\n  const company = String(job.company || '').trim();\n\n  const jobUrl = String(job.job_url || '')\n    .trim()\n    .split('?')[0]\n    .split('#')[0]\n    .replace(/\\/+$/, '');\n\n  if (\n    !title ||\n    !company ||\n    !/^https?:\\/\\/[^\\s/]+/i.test(jobUrl)\n  ) {\n    stats.invalid_jobs++;\n    continue;\n  }\n\n  // Use the canonical posting URL as the\n  // persistent queue identifier.\n\n  const jobKey = jobUrl;\n\n  if (seen.has(jobKey)) {\n    stats.duplicates_within_execution++;\n    continue;\n  }\n\n  seen.add(jobKey);\n\n  const payload = {\n    ...job,\n    job_url: jobUrl,\n    job_key: jobKey\n  };\n\n  const payloadJson = JSON.stringify(payload);\n\n  output.push({\n    json: {\n      job_key: jobKey,\n\n      employer_key:\n        String(job.employer_key || '').trim(),\n\n      company,\n\n      title,\n\n      job_url: jobUrl,\n\n      source:\n        String(job.source || 'ATS').trim(),\n\n      payload_json: payloadJson,\n\n      status: 'pending',\n\n      queued_at: queuedAt,\n\n      processed_at: null,\n\n      attempt_count: 0,\n\n      last_error: ''\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n\n  stats.payload_characters += payloadJson.length;\n}\n\nstats.prepared = output.length;\n\nconsole.log(\n  '=== PREPARE JOB QUEUE RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        160
+      ],
+      "id": "aefff95c-7e7f-46f6-9f69-caf8793dd0e9",
+      "name": "Prepare Job Queue"
+    },
+    {
+      "parameters": {
+        "operation": "rowNotExists",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "ATS Job Queue"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "job_key",
+              "keyValue": "={{ $json.job_key }}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1744,
+        160
+      ],
+      "id": "160fca66-6db4-472b-a14f-95f748dc1902",
+      "name": "Check New Jobs"
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "ATS Job Queue"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "job_key",
+              "displayName": "job_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "employer_key",
+              "displayName": "employer_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "title",
+              "displayName": "title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "job_url",
+              "displayName": "job_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "payload_json",
+              "displayName": "payload_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "queued_at",
+              "displayName": "queued_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "processed_at",
+              "displayName": "processed_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "attempt_count",
+              "displayName": "attempt_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "last_error",
+              "displayName": "last_error",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1952,
+        160
+      ],
+      "id": "e0c5347f-46b3-47a1-8a27-1fecda3eae8c",
+      "name": "Insert New Jobs"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\n\nconst registry = new Map(\n  $('Get Employers').all().map(item => [\n    String(item.json.employer_key || '').trim(),\n    item.json\n  ])\n);\n\nconst checkedAt = new Date().toISOString();\n\nconst output = [];\nconst failedEmployers = [];\n\nconst stats = {\n  employer_responses: items.length,\n  successful_retrievals: 0,\n  failed_retrievals: 0,\n  empty_boards: 0,\n  jobs_received: 0,\n  duplicate_posting_ids: 0,\n  unmatched_employers: 0,\n  incomplete_responses: 0,\n  registry_updates: 0\n};\n\n// ======================================================\n// 1. HELPERS\n// ======================================================\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction parseBody(response) {\n  const body = response.body ?? response.data ?? response;\n\n  if (typeof body === 'string') {\n    try {\n      return JSON.parse(body);\n    } catch {\n      return null;\n    }\n  }\n\n  return body;\n}\n\nfunction extractJobs(body, platform) {\n  switch (platform) {\n    case 'lever':\n      return Array.isArray(body)\n        ? body\n        : null;\n\n    case 'ashby':\n    case 'greenhouse':\n    case 'workable':\n      return Array.isArray(body?.jobs)\n        ? body.jobs\n        : null;\n\n    case 'bamboohr':\n      return Array.isArray(body?.result)\n        ? body.result\n        : null;\n\n    case 'rippling':\n      return Array.isArray(body?.items)\n        ? body.items\n        : null;\n\n    default:\n      return null;\n  }\n}\n\nfunction postingId(job, platform) {\n  if (!job || typeof job !== 'object') {\n    return '';\n  }\n\n  switch (platform) {\n    case 'workable':\n      return clean(job.shortcode);\n\n    case 'rippling':\n      return clean(job.id || job.uuid);\n\n    default:\n      return clean(job.id);\n  }\n}\n\nfunction incompleteResponse(body, jobs, platform) {\n  if (!Array.isArray(jobs)) {\n    return false;\n  }\n\n  if (jobs.some(job => !postingId(job, platform))) {\n    return true;\n  }\n\n  if (\n    platform === 'bamboohr' &&\n    body?.meta?.totalCount != null\n  ) {\n    const expected = Number(body.meta.totalCount);\n\n    if (\n      Number.isFinite(expected) &&\n      expected !== jobs.length\n    ) {\n      return true;\n    }\n  }\n\n  if (\n    platform === 'greenhouse' &&\n    body?.meta?.total != null\n  ) {\n    const expected = Number(body.meta.total);\n\n    if (\n      Number.isFinite(expected) &&\n      expected !== jobs.length\n    ) {\n      return true;\n    }\n  }\n\n  if (platform === 'rippling') {\n    if (\n      body.page != null &&\n      Number(body.page) !== 0\n    ) {\n      return true;\n    }\n\n    if (\n      body.totalPages != null &&\n      Number(body.totalPages) > 1\n    ) {\n      return true;\n    }\n\n    if (\n      body.totalItems != null &&\n      Number(body.totalItems) !== jobs.length\n    ) {\n      return true;\n    }\n  }\n\n  return false;\n}\n\n// ======================================================\n// 2. PROCESS EMPLOYER RESPONSES\n// ======================================================\n\nfor (let i = 0; i < items.length; i++) {\n  const response = items[i].json || {};\n\n  let employer;\n\n  try {\n    employer = $('ATS Queue').itemMatching(i).json;\n  } catch {\n    stats.unmatched_employers++;\n    continue;\n  }\n\n  const employerKey = clean(employer.employer_key);\n  const original = registry.get(employerKey);\n\n  if (!employerKey || !original) {\n    stats.unmatched_employers++;\n    continue;\n  }\n\n  const platform =\n    clean(employer.ats_type).toLowerCase();\n\n  const status = Number(\n    response.statusCode ??\n    response.status ??\n    0\n  );\n\n  const validStatus =\n    status === 0 ||\n    (status >= 200 && status < 300);\n\n  const body = parseBody(response);\n  const jobs = extractJobs(body, platform);\n\n  const incomplete =\n    incompleteResponse(body, jobs, platform);\n\n  if (incomplete) {\n    stats.incomplete_responses++;\n  }\n\n  const success =\n    !response.error &&\n    validStatus &&\n    Array.isArray(jobs) &&\n    !incomplete;\n\n  let jobCount;\n  let consecutiveFailures;\n\n  // ====================================================\n  // 3. SUCCESS OR FAILURE\n  // ====================================================\n\n  if (success) {\n    const uniqueIds = new Set(\n      jobs.map(job => postingId(job, platform))\n    );\n\n    jobCount = uniqueIds.size;\n    consecutiveFailures = 0;\n\n    stats.successful_retrievals++;\n    stats.jobs_received += jobCount;\n\n    stats.duplicate_posting_ids +=\n      jobs.length - jobCount;\n\n    if (jobCount === 0) {\n      stats.empty_boards++;\n    }\n  } else {\n    jobCount = original.job_count ?? null;\n\n    consecutiveFailures =\n      Math.max(\n        0,\n        Number(original.consecutive_failures) || 0\n      ) + 1;\n\n    stats.failed_retrievals++;\n\n    failedEmployers.push({\n      company: employer.company,\n      employer_key: employerKey,\n      ats_type: employer.ats_type,\n      api_url: employer.api_url,\n      http_status: status || null,\n\n      consecutive_failures:\n        consecutiveFailures,\n\n      reason:\n        response.error?.message ||\n        (\n          incomplete\n            ? 'Incomplete listing response'\n            : 'Unexpected response structure or HTTP status'\n        )\n    });\n  }\n\n  // ====================================================\n  // 4. PREPARE REGISTRY UPDATE\n  // ====================================================\n\n  output.push({\n    json: {\n      employer_key: employerKey,\n      api_url: employer.api_url,\n      last_checked: checkedAt,\n      job_count: jobCount,\n      consecutive_failures: consecutiveFailures\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n}\n\n// ======================================================\n// 5. LOGGING\n// ======================================================\n\nstats.registry_updates = output.length;\n\nconsole.log(\n  '=== ATS REGISTRY UPDATE SUMMARY ===',\n  JSON.stringify(stats, null, 2)\n);\n\nif (failedEmployers.length > 0) {\n  console.log(\n    '=== FAILED ATS EMPLOYERS ===',\n    JSON.stringify(failedEmployers, null, 2)\n  );\n}\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        624,
+        32
+      ],
+      "id": "d77194bd-e847-4f5f-ae26-7da51576618b",
+      "name": "Prepare Registry Updates"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Employer ATS Registry"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "employer_key",
+              "keyValue": "={{ $json.employer_key }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {
+            "preferred_region": false,
+            "active": false
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "employer_key",
+              "displayName": "employer_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "website",
+              "displayName": "website",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "careers_url",
+              "displayName": "careers_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "industry",
+              "displayName": "industry",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "city",
+              "displayName": "city",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "province",
+              "displayName": "province",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "priority",
+              "displayName": "priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "preferred_region",
+              "displayName": "preferred_region",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "ats_type",
+              "displayName": "ats_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "board_token",
+              "displayName": "board_token",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "api_url",
+              "displayName": "api_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_source",
+              "displayName": "discovery_source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_url",
+              "displayName": "discovery_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_category",
+              "displayName": "discovery_category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_year",
+              "displayName": "discovery_year",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_score",
+              "displayName": "discovery_score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_rank",
+              "displayName": "discovery_rank",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "directory_job_count",
+              "displayName": "directory_job_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "directory_count_checked",
+              "displayName": "directory_count_checked",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "profile_checked_at",
+              "displayName": "profile_checked_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "hiring_signal",
+              "displayName": "hiring_signal",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "integration_status",
+              "displayName": "integration_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "last_checked",
+              "displayName": "last_checked",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "job_count",
+              "displayName": "job_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "consecutive_failures",
+              "displayName": "consecutive_failures",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        848,
+        32
+      ],
+      "id": "ff7d391b-1080-40d4-beba-2286ecf8011c",
+      "name": "Update Registry"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "triggerAtMinute": 50
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -176,
+        -112
+      ],
+      "id": "ab047f63-96b0-4437-b674-b5061bb084d8",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -176,
+        48
+      ],
+      "id": "470677dd-8e45-4123-9564-ec4f1a5a3e99",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.api_url }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        400,
+        32
+      ],
+      "id": "74fde015-53ff-4164-977d-517757df6297",
+      "name": "Rippling Jobs",
+      "retryOnFail": true,
+      "alwaysOutputData": false,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// RIPPLING LISTINGS\n// Extract and deduplicate postings before detail retrieval.\n// ======================================================\n\nconst items = $input.all();\n\nconst output = [];\nconst failedEmployers = [];\n\nconst stats = {\n  employer_responses: items.length,\n  successful_employers: 0,\n  failed_employers: 0,\n  unmatched_employers: 0,\n  incomplete_boards: 0,\n  empty_boards: 0,\n  listing_records: 0,\n  invalid_jobs: 0,\n  duplicate_listings_merged: 0,\n  remote_jobs: 0,\n  hybrid_jobs: 0,\n  onsite_jobs: 0,\n  mixed_workplace_jobs: 0,\n  unknown_workplace: 0,\n  normalized: 0\n};\n\n// ======================================================\n// 1. HELPERS\n// ======================================================\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction unique(values) {\n  const seen = new Set();\n\n  return values.filter(value => {\n    const key = clean(value).toLowerCase();\n\n    if (!key || seen.has(key)) return false;\n\n    seen.add(key);\n    return true;\n  });\n}\n\nfunction parseBody(response) {\n  const body = response.body ?? response.data ?? response;\n\n  if (typeof body === 'string') {\n    try {\n      return JSON.parse(body);\n    } catch {\n      return null;\n    }\n  }\n\n  return body;\n}\n\nfunction validUrl(value) {\n  return /^https?:\\/\\/[^/\\s?#]+(?:[/?#]|$)/i.test(\n    clean(value)\n  );\n}\n\nfunction workplace(value) {\n  const type = clean(value)\n    .toUpperCase()\n    .replace(/[\\s-]+/g, '_');\n\n  switch (type) {\n    case 'REMOTE':\n      return 'Remote';\n\n    case 'HYBRID':\n      return 'Hybrid';\n\n    case 'ON_SITE':\n    case 'ONSITE':\n    case 'IN_PERSON':\n      return 'Onsite';\n\n    default:\n      return 'Unknown';\n  }\n}\n\nfunction normalizeLocation(location) {\n  if (!location || typeof location !== 'object') {\n    return null;\n  }\n\n  const city = clean(location.city);\n  const state = clean(location.state);\n  const country = clean(location.country);\n\n  const name =\n    clean(location.name) ||\n    unique([city, state, country]).join(', ');\n\n  return {\n    name,\n    city,\n    state,\n    state_code: clean(location.stateCode),\n    country,\n    country_code: clean(location.countryCode),\n\n    workplace_type:\n      workplace(location.workplaceType)\n  };\n}\n\nfunction locationKey(location) {\n  return JSON.stringify([\n    location.name,\n    location.city,\n    location.state,\n    location.country,\n    location.workplace_type\n  ]).toLowerCase();\n}\n\nfunction formatLocation(location) {\n  const structured = unique([\n    location.city,\n    location.state,\n    location.country\n  ]).join(', ');\n\n  return structured || location.name || '';\n}\n\nfunction completeBoard(body) {\n  if (!Array.isArray(body?.items)) {\n    return false;\n  }\n\n  if (\n    body.page != null &&\n    Number(body.page) !== 0\n  ) {\n    return false;\n  }\n\n  if (\n    body.totalPages != null &&\n    Number(body.totalPages) > 1\n  ) {\n    return false;\n  }\n\n  if (\n    body.totalItems != null &&\n    Number(body.totalItems) !== body.items.length\n  ) {\n    return false;\n  }\n\n  return true;\n}\n\n// ======================================================\n// 2. PROCESS EMPLOYER RESPONSES\n// ======================================================\n\nfor (let i = 0; i < items.length; i++) {\n  const response = items[i].json || {};\n\n  let employer;\n\n  try {\n    employer = $('ATS Queue').itemMatching(i).json;\n  } catch {\n    stats.unmatched_employers++;\n    continue;\n  }\n\n  const body = parseBody(response);\n\n  const status = Number(\n    response.statusCode ??\n    response.status ??\n    0\n  );\n\n  const validStatus =\n    status === 0 ||\n    (status >= 200 && status < 300);\n\n  if (\n    response.error ||\n    !validStatus ||\n    !Array.isArray(body?.items)\n  ) {\n    stats.failed_employers++;\n\n    failedEmployers.push({\n      company: employer.company,\n      board_token: employer.board_token,\n      http_status: status || null,\n\n      reason:\n        response.error?.message ||\n        'Invalid Rippling listing response'\n    });\n\n    continue;\n  }\n\n  // Detect pagination rather than silently losing jobs.\n\n  if (!completeBoard(body)) {\n    stats.incomplete_boards++;\n    stats.failed_employers++;\n\n    failedEmployers.push({\n      company: employer.company,\n      board_token: employer.board_token,\n      received: body.items.length,\n      total_items: body.totalItems ?? null,\n      total_pages: body.totalPages ?? null,\n      reason: 'Incomplete paginated board'\n    });\n\n    continue;\n  }\n\n  stats.successful_employers++;\n  stats.listing_records += body.items.length;\n\n  if (body.items.length === 0) {\n    stats.empty_boards++;\n  }\n\n  // ====================================================\n  // 3. GROUP DUPLICATE POSTINGS BY JOB ID\n  // ====================================================\n\n  const groupedJobs = new Map();\n\n  for (const job of body.items) {\n    if (!job || typeof job !== 'object') {\n      stats.invalid_jobs++;\n      continue;\n    }\n\n    const jobId = clean(job.id || job.uuid);\n    const title = clean(job.name || job.title);\n\n    if (!jobId || !title) {\n      stats.invalid_jobs++;\n      continue;\n    }\n\n    if (!groupedJobs.has(jobId)) {\n      groupedJobs.set(jobId, {\n        job,\n        title,\n        locations: new Map()\n      });\n    } else {\n      stats.duplicate_listings_merged++;\n    }\n\n    const grouped = groupedJobs.get(jobId);\n\n    const locations = Array.isArray(job.locations)\n      ? job.locations\n      : job.location\n        ? [job.location]\n        : [];\n\n    for (const rawLocation of locations) {\n      const location = normalizeLocation(rawLocation);\n\n      if (!location) continue;\n\n      grouped.locations.set(\n        locationKey(location),\n        location\n      );\n    }\n  }\n\n  // ====================================================\n  // 4. PREPARE LISTING RECORDS\n  // ====================================================\n\n  for (const [jobId, group] of groupedJobs) {\n    const job = group.job;\n\n    const detailBaseUrl = clean(\n      employer.detail_base_url\n    ).replace(/\\/+$/, '');\n\n    if (!validUrl(detailBaseUrl)) {\n      stats.invalid_jobs++;\n      continue;\n    }\n\n    const jobUrl = validUrl(job.url)\n      ? clean(job.url)\n      : `https://ats.rippling.com/${encodeURIComponent(employer.board_token)}/jobs/${encodeURIComponent(jobId)}`;\n\n    const locationDetails =\n      [...group.locations.values()];\n\n    const locations = unique(\n      locationDetails.map(formatLocation)\n    );\n\n    const workplaceTypes = unique(\n      locationDetails.map(\n        location => location.workplace_type\n      )\n    );\n\n    let workplaceType = 'Unknown';\n\n    if (workplaceTypes.length === 1) {\n      workplaceType = workplaceTypes[0];\n    } else if (workplaceTypes.length > 1) {\n      workplaceType = 'Mixed';\n    }\n\n    const hasRemoteLocation =\n      workplaceTypes.includes('Remote');\n\n    const remote =\n      hasRemoteLocation\n        ? true\n        : workplaceTypes.length === 0 ||\n          workplaceTypes.includes('Unknown')\n          ? null\n          : false;\n\n    switch (workplaceType) {\n      case 'Remote':\n        stats.remote_jobs++;\n        break;\n\n      case 'Hybrid':\n        stats.hybrid_jobs++;\n        break;\n\n      case 'Onsite':\n        stats.onsite_jobs++;\n        break;\n\n      case 'Mixed':\n        stats.mixed_workplace_jobs++;\n        break;\n\n      default:\n        stats.unknown_workplace++;\n    }\n\n    output.push({\n      json: {\n        job_id: jobId,\n        posting_id: jobId,\n        requisition_id: null,\n\n        title: group.title,\n        company: employer.company,\n\n        job_url: jobUrl,\n\n        detail_url:\n          `${detailBaseUrl}/${encodeURIComponent(jobId)}`,\n\n        location: locations.join(' | '),\n        locations,\n\n        location_details: locationDetails,\n\n        workplace_type: workplaceType,\n        workplace_types: workplaceTypes,\n        remote,\n\n        requires_remote_eligibility_verification:\n          remote !== false,\n\n        department:\n          clean(\n            job.department?.name ||\n            job.department?.displayName ||\n            (\n              typeof job.department === 'string'\n                ? job.department\n                : ''\n            )\n          ),\n\n        language:\n          clean(job.language),\n\n        description: '',\n\n        salary: null,\n        salary_min: null,\n        salary_max: null,\n        salary_currency: null,\n        salary_period: null,\n\n        requires_salary_verification: true,\n\n        employer_key:\n          employer.employer_key,\n\n        registry_id:\n          employer.registry_id,\n\n        board_token:\n          employer.board_token,\n\n        industry:\n          employer.industry || '',\n\n        industry_priority:\n          employer.priority ?? 99,\n\n        employer_province:\n          employer.province || '',\n\n        source: 'Rippling',\n\n        source_method:\n          'public_job_board_api',\n\n        screening_stage:\n          'listing',\n\n        parse_status:\n          'DETAIL_PENDING'\n      },\n\n      pairedItem: {\n        item: i\n      }\n    });\n  }\n}\n\n// ======================================================\n// 5. EXECUTION LOGGING\n// ======================================================\n\nstats.normalized = output.length;\n\nconsole.log(\n  '=== RIPPLING LISTING RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nif (failedEmployers.length > 0) {\n  console.log(\n    '=== FAILED RIPPLING EMPLOYERS ===',\n    JSON.stringify(failedEmployers, null, 2)\n  );\n}\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        624,
+        160
+      ],
+      "id": "db11aa31-57c6-4635-9c6f-62fb18a4313f",
+      "name": "Rippling Listings"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.detail_url }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1500
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1072,
+        160
+      ],
+      "id": "03dc8d88-beb0-44b8-808e-0fa186e6635a",
+      "name": "Rippling Details",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// RIPPLING NORMALIZE\n// Combine listing metadata with full posting details.\n// ======================================================\n\nconst items = $input.all();\n\nconst output = [];\nconst seen = new Set();\nconst failedJobs = [];\n\nconst stats = {\n  detail_responses: items.length,\n  successful_details: 0,\n  failed_details: 0,\n  unmatched_listings: 0,\n  identity_mismatches: 0,\n  duplicate_jobs: 0,\n  missing_descriptions: 0,\n  salaries_confirmed: 0,\n  salaries_missing: 0,\n  salaries_requiring_review: 0,\n  multiple_salary_ranges: 0,\n  remote_jobs: 0,\n  hybrid_jobs: 0,\n  onsite_jobs: 0,\n  mixed_workplace_jobs: 0,\n  unknown_workplace: 0,\n  normalized: 0,\n  payload_characters: 0\n};\n\n// ======================================================\n// 1. GENERAL HELPERS\n// ======================================================\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction unique(values) {\n  const seenValues = new Set();\n\n  return values.filter(value => {\n    const key = clean(value).toLowerCase();\n\n    if (!key || seenValues.has(key)) {\n      return false;\n    }\n\n    seenValues.add(key);\n    return true;\n  });\n}\n\nfunction parseBody(response) {\n  const body = response.body ?? response.data ?? response;\n\n  if (typeof body === 'string') {\n    try {\n      return JSON.parse(body);\n    } catch {\n      return null;\n    }\n  }\n\n  return body;\n}\n\nfunction validUrl(value) {\n  return /^https?:\\/\\/[^/\\s?#]+(?:[/?#]|$)/i.test(\n    clean(value)\n  );\n}\n\nfunction label(value) {\n  if (typeof value === 'string') {\n    return clean(value);\n  }\n\n  if (value && typeof value === 'object') {\n    return clean(\n      value.displayName ||\n      value.name ||\n      value.label ||\n      value.id\n    );\n  }\n\n  return '';\n}\n\n// ======================================================\n// 2. HTML DESCRIPTION CLEANING\n// ======================================================\n\nfunction decodeHtml(value) {\n  const entities = {\n    nbsp: ' ',\n    amp: '&',\n    quot: '\"',\n    apos: \"'\",\n    lt: '<',\n    gt: '>',\n    ndash: '–',\n    mdash: '—',\n    bull: '•',\n    rsquo: '’',\n    lsquo: '‘',\n    rdquo: '”',\n    ldquo: '“',\n    hellip: '…',\n    thinsp: ' ',\n    ensp: ' ',\n    emsp: ' '\n  };\n\n  return clean(value)\n\n    .replace(/&#x([0-9a-f]+);/gi, (match, n) => {\n      const code = parseInt(n, 16);\n\n      return code >= 0 && code <= 0x10FFFF\n        ? String.fromCodePoint(code)\n        : match;\n    })\n\n    .replace(/&#(\\d+);/g, (match, n) => {\n      const code = Number(n);\n\n      return code >= 0 && code <= 0x10FFFF\n        ? String.fromCodePoint(code)\n        : match;\n    })\n\n    .replace(/&([a-z]+);/gi, (match, name) =>\n      entities[name.toLowerCase()] ?? match\n    );\n}\n\nfunction htmlToText(value) {\n  if (!value) return '';\n\n  let text = String(value);\n\n  if (\n    !/<[a-z][^>]*>/i.test(text) &&\n    /&lt;[a-z]/i.test(text)\n  ) {\n    text = decodeHtml(text);\n  }\n\n  return decodeHtml(\n    text\n      .replace(\n        /<(script|style)\\b[^>]*>[\\s\\S]*?<\\/\\1>/gi,\n        ''\n      )\n      .replace(/<!--[\\s\\S]*?-->/g, '')\n      .replace(/<br\\s*\\/?>/gi, '\\n')\n      .replace(/<li\\b[^>]*>/gi, '\\n• ')\n      .replace(\n        /<\\/(?:p|div|li|h[1-6]|ul|ol|tr|section)>/gi,\n        '\\n'\n      )\n      .replace(/<[^>]+>/g, '')\n  )\n    .replace(/\\r/g, '')\n    .replace(/[\\u00A0\\u202F\\u2007]/g, ' ')\n    .replace(/[\\u200B\\u200C\\u200D\\uFEFF]/g, '')\n    .replace(/[ \\t]+/g, ' ')\n    .replace(/ *\\n */g, '\\n')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\n// ======================================================\n// 3. BUILD COMPLETE DESCRIPTION\n// ======================================================\n\nfunction buildDescription(detail) {\n  const parts = [];\n  const seenParts = new Set();\n\n  function add(heading, value) {\n    const text = htmlToText(value);\n\n    if (!text || seenParts.has(text)) {\n      return;\n    }\n\n    seenParts.add(text);\n\n    parts.push(\n      heading\n        ? `${heading}\\n${text}`\n        : text\n    );\n  }\n\n  if (typeof detail.description === 'string') {\n    add('', detail.description);\n  } else {\n    add(\n      'About the Company',\n      detail.description?.company\n    );\n\n    add(\n      'Role Description',\n      detail.description?.role\n    );\n\n    add(\n      'Requirements',\n      detail.description?.requirements\n    );\n\n    add(\n      'Benefits',\n      detail.description?.benefits\n    );\n  }\n\n  add('Qualifications', detail.qualifications);\n  add('Requirements', detail.requirements);\n  add('Benefits', detail.benefits);\n\n  return parts.join('\\n\\n');\n}\n\n// ======================================================\n// 4. EMPLOYMENT TYPE\n// ======================================================\n\nfunction employmentType(value) {\n  if (typeof value === 'string') {\n    return clean(value);\n  }\n\n  if (value && typeof value === 'object') {\n    // Rippling may place the human-readable value in id.\n\n    return clean(\n      value.id ||\n      value.displayName ||\n      value.name ||\n      value.label\n    );\n  }\n\n  return '';\n}\n\n// ======================================================\n// 5. COMPENSATION HELPERS\n// ======================================================\n\nfunction numericAmount(value) {\n  if (value == null || value === '') {\n    return null;\n  }\n\n  const raw = clean(value)\n    .replace(/,/g, '')\n    .replace(/^[A-Z]{3}\\s*/i, '')\n    .replace(/^[€£$]\\s*/, '');\n\n  if (!/^\\d+(?:\\.\\d+)?$/.test(raw)) {\n    return null;\n  }\n\n  const number = Number(raw);\n\n  return Number.isFinite(number) && number >= 0\n    ? number\n    : null;\n}\n\nfunction salaryCurrency(value) {\n  const candidates =\n    value && typeof value === 'object'\n      ? [\n          value.code,\n          value.id,\n          value.label,\n          value.name\n        ]\n      : [value];\n\n  for (const candidate of candidates) {\n    const code = clean(candidate).toUpperCase();\n\n    if (/^[A-Z]{3}$/.test(code)) {\n      return code;\n    }\n  }\n\n  return null;\n}\n\nfunction salaryPeriod(value) {\n  const raw =\n    value && typeof value === 'object'\n      ? [\n          value.id,\n          value.label,\n          value.name\n        ].filter(Boolean).join(' ')\n      : clean(value);\n\n  const text = raw\n    .toLowerCase()\n    .replace(/[_-]/g, ' ');\n\n  if (\n    /\\b(?:annual|annually|year|yearly|annum)\\b/\n      .test(text)\n  ) {\n    return 'year';\n  }\n\n  if (/\\b(?:hour|hourly)\\b/.test(text)) {\n    return 'hour';\n  }\n\n  if (/\\b(?:month|monthly)\\b/.test(text)) {\n    return 'month';\n  }\n\n  if (/\\b(?:biweekly|bi weekly|fortnight)\\b/.test(text)) {\n    return 'biweekly';\n  }\n\n  if (/\\b(?:week|weekly)\\b/.test(text)) {\n    return 'week';\n  }\n\n  if (/\\b(?:day|daily)\\b/.test(text)) {\n    return 'day';\n  }\n\n  return null;\n}\n\n// ======================================================\n// 6. EXTRACT STRUCTURED SALARY RANGES\n// ======================================================\n\nfunction extractSalaryRanges(detail) {\n  const raw = detail.payRangeDetails;\n\n  const records = Array.isArray(raw)\n    ? raw\n    : raw && typeof raw === 'object'\n      ? [raw]\n      : [];\n\n  const ranges = [];\n  const seenRanges = new Set();\n\n  let invalidRanges = 0;\n\n  for (const record of records) {\n    if (!record || typeof record !== 'object') {\n      invalidRanges++;\n      continue;\n    }\n\n    const minimum = numericAmount(\n      record.rangeStart ??\n      record.minimum ??\n      record.min\n    );\n\n    const maximum = numericAmount(\n      record.rangeEnd ??\n      record.maximum ??\n      record.max\n    );\n\n    const currency = salaryCurrency(record.currency);\n\n    const period = salaryPeriod(\n      record.frequency ??\n      record.period\n    );\n\n    if (\n      (minimum === null && maximum === null) ||\n      (\n        minimum !== null &&\n        maximum !== null &&\n        minimum > maximum\n      )\n    ) {\n      invalidRanges++;\n      continue;\n    }\n\n    const range = {\n      minimum,\n      maximum,\n      currency,\n      period,\n\n      tier:\n        label(\n          record.location ||\n          record.tier\n        ) || null,\n\n      remote:\n        typeof record.isRemote === 'boolean'\n          ? record.isRemote\n          : null\n    };\n\n    const key = JSON.stringify(range);\n\n    if (!seenRanges.has(key)) {\n      seenRanges.add(key);\n      ranges.push(range);\n    }\n  }\n\n  return {\n    ranges,\n    raw,\n    invalidRanges\n  };\n}\n\nfunction formatSalaryRange(range) {\n  const amounts =\n    range.minimum !== null &&\n    range.maximum !== null\n      ? `${range.minimum}-${range.maximum}`\n      : range.minimum !== null\n        ? `from ${range.minimum}`\n        : `up to ${range.maximum}`;\n\n  return [\n    range.currency,\n    amounts,\n\n    range.period\n      ? `per ${range.period}`\n      : '',\n\n    range.tier\n      ? `(${range.tier})`\n      : ''\n  ].filter(Boolean).join(' ');\n}\n\nfunction extractSalaryEvidence(description) {\n  return unique(\n    description\n      .split('\\n')\n      .map(clean)\n      .filter(line =>\n        /\\b(?:salary|compensation|base pay|pay range|hourly rate|annual pay|remuneration)\\b/i\n          .test(line) ||\n\n        /(?:CAD|USD|GBP|EUR|C\\$|US\\$|\\$)\\s*\\d[\\d,.]*(?:\\s*k)?\\b/i\n          .test(line)\n      )\n  );\n}\n\n// ======================================================\n// 7. PROCESS DETAIL RESPONSES\n// ======================================================\n\nfor (let i = 0; i < items.length; i++) {\n  const response = items[i].json || {};\n\n  let listing;\n\n  try {\n    listing = $('ATS Pre-Screen').itemMatching(i).json;\n  } catch {\n    stats.unmatched_listings++;\n    continue;\n  }\n\n  const detail = parseBody(response);\n\n  const status = Number(\n    response.statusCode ??\n    response.status ??\n    0\n  );\n\n  const validStatus =\n    status === 0 ||\n    (status >= 200 && status < 300);\n\n  if (\n    response.error ||\n    !validStatus ||\n    !detail ||\n    typeof detail !== 'object' ||\n    Array.isArray(detail)\n  ) {\n    stats.failed_details++;\n\n    failedJobs.push({\n      company: listing.company,\n      title: listing.title,\n      job_id: listing.job_id,\n      http_status: status || null,\n\n      reason:\n        response.error?.message ||\n        'Invalid detail response'\n    });\n\n    continue;\n  }\n\n  // ====================================================\n  // 8. VERIFY JOB IDENTITY\n  // ====================================================\n\n  const expectedId = clean(listing.job_id);\n\n  const detailId = clean(\n    detail.uuid ||\n    detail.id\n  );\n\n  if (!expectedId || detailId !== expectedId) {\n    stats.identity_mismatches++;\n    stats.failed_details++;\n\n    failedJobs.push({\n      company: listing.company,\n      title: listing.title,\n      expected_id: expectedId,\n      received_id: detailId,\n\n      reason:\n        'Detail response identity mismatch'\n    });\n\n    continue;\n  }\n\n  const identity =\n    `rippling:${listing.board_token}:${expectedId}`;\n\n  if (seen.has(identity)) {\n    stats.duplicate_jobs++;\n    continue;\n  }\n\n  seen.add(identity);\n  stats.successful_details++;\n\n  // ====================================================\n  // 9. DESCRIPTION\n  // ====================================================\n\n  const description = buildDescription(detail);\n\n  const roleDescription =\n    typeof detail.description === 'string'\n      ? htmlToText(detail.description)\n      : htmlToText(detail.description?.role);\n\n  if (!roleDescription) {\n    stats.missing_descriptions++;\n\n    failedJobs.push({\n      company: listing.company,\n      title: listing.title,\n      job_id: expectedId,\n      reason: 'Missing role description'\n    });\n\n    continue;\n  }\n\n  // ====================================================\n  // 10. LOCATION AND WORKPLACE\n  // ====================================================\n\n  const detailLocations = Array.isArray(detail.workLocations)\n    ? detail.workLocations.map(label).filter(Boolean)\n    : [];\n\n  // Structured listing locations remain authoritative\n  // for country, province and workplace arrangement.\n  // Detail location labels are preserved separately.\n\n  const locations = unique([\n    ...(\n      Array.isArray(listing.locations)\n        ? listing.locations\n        : []\n    ),\n\n    ...(\n      listing.locations?.length\n        ? []\n        : detailLocations\n    )\n  ]);\n\n  const workplace =\n    listing.workplace_type || 'Unknown';\n\n  switch (workplace) {\n    case 'Remote':\n      stats.remote_jobs++;\n      break;\n\n    case 'Hybrid':\n      stats.hybrid_jobs++;\n      break;\n\n    case 'Onsite':\n      stats.onsite_jobs++;\n      break;\n\n    case 'Mixed':\n      stats.mixed_workplace_jobs++;\n      break;\n\n    default:\n      stats.unknown_workplace++;\n  }\n\n  // ====================================================\n  // 11. COMPENSATION\n  // ====================================================\n\n  const salaryResult = extractSalaryRanges(detail);\n  const ranges = salaryResult.ranges;\n\n  const salaryEvidence =\n    extractSalaryEvidence(description);\n\n  let salary = null;\n  let salaryMin = null;\n  let salaryMax = null;\n  let currency = null;\n  let period = null;\n\n  let salaryStatus = 'missing';\n  let requiresSalaryVerification = true;\n\n  if (ranges.length > 0) {\n    salary = ranges\n      .map(formatSalaryRange)\n      .join(' | ');\n\n    salaryEvidence.unshift(\n      ...ranges.map(formatSalaryRange)\n    );\n\n    if (ranges.length > 1) {\n      stats.multiple_salary_ranges++;\n    }\n\n    // A single complete, unambiguous range can be\n    // exposed as scalar salary fields.\n    // Multiple location-based ranges remain separate.\n\n    if (\n      ranges.length === 1 &&\n      salaryResult.invalidRanges === 0 &&\n      ranges[0].minimum !== null &&\n      ranges[0].maximum !== null &&\n      ranges[0].currency &&\n      ranges[0].period\n    ) {\n      salaryMin = ranges[0].minimum;\n      salaryMax = ranges[0].maximum;\n      currency = ranges[0].currency;\n      period = ranges[0].period;\n\n      salaryStatus = 'confirmed';\n\n      // A geographically scoped range still requires\n      // verification against the candidate's location.\n\n      requiresSalaryVerification =\n        Boolean(ranges[0].tier);\n\n      if (requiresSalaryVerification) {\n        stats.salaries_requiring_review++;\n      } else {\n        stats.salaries_confirmed++;\n      }\n    } else {\n      salaryStatus =\n        ranges.length > 1\n          ? 'multiple_ranges'\n          : 'structured_review';\n\n      stats.salaries_requiring_review++;\n    }\n  } else if (\n    salaryEvidence.length > 0 ||\n    salaryResult.invalidRanges > 0\n  ) {\n    salaryStatus = 'description_review';\n    stats.salaries_requiring_review++;\n  } else {\n    stats.salaries_missing++;\n  }\n\n  // ====================================================\n  // 12. NORMALIZED OUTPUT\n  // ====================================================\n\n  output.push({\n    json: {\n      job_id: expectedId,\n      posting_id: expectedId,\n\n      requisition_id:\n        clean(\n          detail.requisitionId ||\n          detail.requisitionCode\n        ) || null,\n\n      title:\n        clean(detail.name) ||\n        listing.title,\n\n      company:\n        listing.company ||\n        label(detail.companyName),\n\n      job_url:\n        listing.job_url,\n\n      apply_url:\n        [\n          detail.applicationUrl,\n          detail.applyUrl,\n          listing.job_url\n        ].map(clean).find(validUrl) || listing.job_url,\n\n      description,\n\n      location:\n        locations.join(' | '),\n\n      locations,\n\n      location_details:\n        listing.location_details || [],\n\n      detail_location_labels:\n        detailLocations,\n\n      workplace_type:\n        workplace,\n\n      workplace_types:\n        listing.workplace_types || [],\n\n      remote:\n        listing.remote ?? null,\n\n      requires_remote_eligibility_verification:\n        listing.remote !== false,\n\n      requires_location_verification:\n        locations.length !== 1 ||\n        workplace === 'Mixed' ||\n        workplace === 'Unknown' ||\n        listing.remote !== false,\n\n      employment_type:\n        employmentType(detail.employmentType),\n\n      employment_type_code:\n        clean(detail.employmentType?.label),\n\n      // A creation timestamp is not necessarily\n      // the date the posting was published.\n\n      posted_date:\n        clean(\n          detail.publishedOn ||\n          detail.publishedAt\n        ) || null,\n\n      created_date:\n        clean(detail.createdOn) || null,\n\n      updated_date:\n        clean(detail.updatedOn) || null,\n\n      department:\n        clean(detail.department?.name) ||\n        listing.department || '',\n\n      team:\n        clean(detail.team?.name),\n\n      department_path:\n        Array.isArray(detail.department?.department_tree)\n          ? detail.department.department_tree\n              .map(label)\n              .filter(Boolean)\n          : [],\n\n      salary,\n      salary_min: salaryMin,\n      salary_max: salaryMax,\n      salary_currency: currency,\n      salary_period: period,\n\n      salary_ranges: ranges,\n\n      salary_raw:\n        salaryResult.raw ?? null,\n\n      salary_evidence:\n        unique(salaryEvidence),\n\n      salary_status: salaryStatus,\n\n      requires_salary_verification:\n        requiresSalaryVerification,\n\n      employer_key:\n        listing.employer_key,\n\n      registry_id:\n        listing.registry_id,\n\n      board_token:\n        listing.board_token,\n\n      industry:\n        listing.industry || '',\n\n      industry_priority:\n        listing.industry_priority ?? 99,\n\n      employer_province:\n        listing.employer_province || '',\n\n      source: 'Rippling',\n\n      source_method:\n        'public_job_board_api',\n\n      screening_stage:\n        'normalized',\n\n      parse_status:\n        'OK'\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n}\n\n// ======================================================\n// 13. EXECUTION SUMMARY\n// ======================================================\n\nstats.normalized = output.length;\n\nstats.payload_characters =\n  JSON.stringify(output).length;\n\nconsole.log(\n  '=== RIPPLING NORMALIZE RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nif (failedJobs.length > 0) {\n  console.log(\n    '=== RIPPLING DETAIL ISSUES ===',\n    JSON.stringify(failedJobs, null, 2)\n  );\n}\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1296,
+        160
+      ],
+      "id": "e69f7f30-3a28-4103-a556-fd6f6504a8d0",
+      "name": "Rippling Normalize"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Get Employers": {
+      "main": [
+        [
+          {
+            "node": "ATS Queue",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Registry Audit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ATS Queue": {
+      "main": [
+        [
+          {
+            "node": "Rippling Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ATS Pre-Screen": {
+      "main": [
+        [
+          {
+            "node": "Rippling Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Job Queue": {
+      "main": [
+        [
+          {
+            "node": "Check New Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check New Jobs": {
+      "main": [
+        [
+          {
+            "node": "Insert New Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Registry Updates": {
+      "main": [
+        [
+          {
+            "node": "Update Registry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get Employers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Get Employers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rippling Jobs": {
+      "main": [
+        [
+          {
+            "node": "Prepare Registry Updates",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Rippling Listings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rippling Listings": {
+      "main": [
+        [
+          {
+            "node": "ATS Pre-Screen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rippling Details": {
+      "main": [
+        [
+          {
+            "node": "Rippling Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rippling Normalize": {
+      "main": [
+        [
+          {
+            "node": "Prepare Job Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "nodeGroups": [],
+  "tags": []
+}

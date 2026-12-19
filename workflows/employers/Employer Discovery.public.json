@@ -1,0 +1,666 @@
+{
+  "name": "Employer Discovery",
+  "nodes": [
+    {
+      "parameters": {
+        "url": "https://www.deloitte.com/content/dam/assets-zone3/ca/en/docs/industries/technology-media-telecommunications/2026/ca-fast-50-winners-2026-en-aoda.pdf",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        224,
+        0
+      ],
+      "id": "3346850e-706e-4c71-998e-bc4fe7ea2b0e",
+      "name": "Deloitte Source"
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        448,
+        0
+      ],
+      "id": "71ffbca0-87df-4f22-bc56-8750bed35f70",
+      "name": "Deloitte Extract"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst items = $input.all();\n\n// ======================================================\n// DELOITTE TECHNOLOGY COMPANY DISCOVERY\n// ======================================================\n\nconst output = [];\nconst seen = new Set();\n\nconst preferredProvinces = new Set([\n  'Alberta',\n  'British Columbia',\n  'Saskatchewan'\n]);\n\nconst stats = {\n  documents_received: items.length,\n  companies_discovered: 0,\n  duplicates: 0,\n  invalid_rows: 0,\n  preferred_provinces: 0,\n  other_provinces: 0,\n  fast_50: 0,\n  enterprise_leaders: 0,\n  companies_to_watch: 0\n};\n\nfunction clean(value) {\n  return String(value ?? '')\n    .replace(/\\u00a0/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction companyKey(company) {\n  return company\n    .toLowerCase()\n    .replace(/\\s+(inc|corp|ltd|limited)\\.?$/i, '')\n    .replace(/[^a-z0-9]/g, '');\n}\n\nfor (const item of items) {\n\n  const pdfText = String(item.json.text || '');\n\n  if (!pdfText.trim()) {\n    throw new Error('Deloitte PDF contains no extracted text.');\n  }\n\n  let category = '';\n  let year = null;\n\n  const lines = pdfText.split(/\\r?\\n/);\n\n  for (const rawLine of lines) {\n\n    const line = clean(rawLine);\n\n    if (!line) continue;\n\n    // Identify the actual ranking sections.\n    // Ignore repeated navigation headers.\n\n    const fast50 = line.match(\n      /^(\\d{4}) Technology Fast 50 ranking$/i\n    );\n\n    const enterprise = line.match(\n      /^(\\d{4}) Enterprise\\s*[—–-]\\s*Industry Leaders ranking$/i\n    );\n\n    const watch = line.match(\n      /^(\\d{4}) Companies-to-Watch ranking$/i\n    );\n\n    if (fast50) {\n      category = 'Technology Fast 50';\n      year = Number(fast50[1]);\n      continue;\n    }\n\n    if (enterprise) {\n      category = 'Enterprise Industry Leaders';\n      year = Number(enterprise[1]);\n      continue;\n    }\n\n    if (watch) {\n      category = 'Companies-to-Watch';\n      year = Number(watch[1]);\n      continue;\n    }\n\n    if (/^The Legal Disclaimer$/i.test(line)) {\n      break;\n    }\n\n    if (!category) continue;\n\n    // Format:\n    // Rank Company – City, Province Growth%\n\n    if (!/^\\d+\\s/.test(line)) continue;\n\n    const match = line.match(\n      /^(\\d+)\\s+(.+?)\\s+[–—-]\\s+(.+),\\s*([A-Za-z ]+?)\\s+([\\d,]+(?:\\.\\d+)?)\\s*%$/\n    );\n\n    if (!match) {\n      stats.invalid_rows++;\n      console.log('UNPARSED ROW:', line);\n      continue;\n    }\n\n    const rank = Number(match[1]);\n    const company = clean(match[2]);\n    const city = clean(match[3]);\n    const province = clean(match[4]);\n\n    const growth = Number(\n      match[5].replace(/,/g, '')\n    );\n\n    stats.companies_discovered++;\n\n    const key = companyKey(company);\n\n    if (seen.has(key)) {\n      stats.duplicates++;\n      continue;\n    }\n\n    seen.add(key);\n\n    const preferredRegion =\n      preferredProvinces.has(province);\n\n    if (preferredRegion) {\n      stats.preferred_provinces++;\n    } else {\n      stats.other_provinces++;\n    }\n\n    if (category === 'Technology Fast 50') {\n      stats.fast_50++;\n    } else if (\n      category === 'Enterprise Industry Leaders'\n    ) {\n      stats.enterprise_leaders++;\n    } else {\n      stats.companies_to_watch++;\n    }\n\n    output.push({\n      json: {\n        company,\n\n        website: '',\n        careers_url: '',\n        industry: '',\n\n        city,\n        province,\n        country: 'Canada',\n\n        priority: null,\n\n        preferred_region: preferredRegion,\n\n        ats_type: '',\n        board_token: '',\n        api_url: '',\n\n        discovery_source: 'Deloitte',\n        discovery_category: category,\n        discovery_year: year,\n\n        source_rank: rank,\n        revenue_growth_pct: growth,\n\n        integration_status: 'pending',\n\n        active: true,\n\n        last_checked: null,\n        job_count: null,\n        consecutive_failures: 0,\n\n        notes:\n          `Deloitte ${year} | ${category} | ` +\n          `Rank ${rank} | Growth ${growth}%`\n      }\n    });\n  }\n}\n\n// Preferred provinces first.\n// Keep other Canadian companies for remote jobs.\n\noutput.sort((a, b) => {\n\n  const regionDifference =\n    Number(b.json.preferred_region) -\n    Number(a.json.preferred_region);\n\n  if (regionDifference !== 0) {\n    return regionDifference;\n  }\n\n  return a.json.source_rank - b.json.source_rank;\n});\n\nstats.retained = output.length;\n\nconsole.log(\n  '=== DELOITTE DISCOVERY RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nif (!output.length) {\n  throw new Error(\n    'No companies extracted from Deloitte rankings.'\n  );\n}\n\nreturn output;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        0
+      ],
+      "id": "1e2fc476-1ad4-43c0-a070-759b5253fb5d",
+      "name": "Deloitte Parse"
+    },
+    {
+      "parameters": {
+        "url": "https://startupsnorth.ca/companies",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        224,
+        128
+      ],
+      "id": "f78a7909-f7f3-4557-9a91-835f7626ba97",
+      "name": "SN Source"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.3,
+      "position": [
+        912,
+        16
+      ],
+      "id": "eb4133f9-87c3-4ca8-9c47-6b8fcc37b7c7",
+      "name": "Merge"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Employer ATS Registry"
+        },
+        "matchType": "allConditions",
+        "returnAll": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1232,
+        16
+      ],
+      "id": "eb0c6f59-69bd-4d57-aa5b-20938af15d75",
+      "name": "Get Existing",
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// COETL — PREPARE NEW EMPLOYERS\n// Append-only employer discovery.\n// Existing registry records must never be overwritten.\n// ======================================================\n\nconst discovered = $('Dedupe').all();\nconst existing = $input.all();\n\nconst output = [];\nconst existingKeys = new Set();\nconst existingNames = new Set();\nconst newKeys = new Set();\n\nconst duplicates = [];\nconst invalid = [];\n\nconst stats = {\n  discovered: discovered.length,\n  existing_registry: existing.length,\n  existing_duplicates: 0,\n  discovery_duplicates: 0,\n  invalid_records: 0,\n  new_employers: 0\n};\n\n// ======================================================\n// 1. HELPERS\n// ======================================================\n\nfunction clean(value) {\n  return String(value ?? '')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction normalizeName(value) {\n  return clean(value)\n    .normalize('NFKD')\n    .replace(/[\\u0300-\\u036f]/g, '')\n    .toLowerCase()\n    .replace(\n      /(?:\\s|,)+(?:incorporated|inc|limited|ltd|corporation|corp|llc|llp|lp)\\.?$/i,\n      ''\n    )\n    .replace(/&/g, 'and')\n    .replace(/[^a-z0-9]/g, '');\n}\n\nfunction asNumber(value) {\n  if (value == null || clean(value) === '') {\n    return null;\n  }\n\n  const n = Number(value);\n\n  return Number.isFinite(n) ? n : null;\n}\n\nfunction asBoolean(value) {\n  if (value === true || value === false) {\n    return value;\n  }\n\n  const text = clean(value).toLowerCase();\n\n  if (['true', 'yes', '1'].includes(text)) {\n    return true;\n  }\n\n  if (['false', 'no', '0'].includes(text)) {\n    return false;\n  }\n\n  return null;\n}\n\nfunction asDate(value) {\n  if (!value) return null;\n\n  const date = new Date(value);\n\n  return Number.isFinite(date.getTime())\n    ? date.toISOString()\n    : null;\n}\n\n// ======================================================\n// 2. VALIDATE EXISTING REGISTRY\n// ======================================================\n\n// The production registry is already populated.\n// An unexpectedly empty response must not permit writes.\n\nif (!existing.length) {\n  throw new Error(\n    'Existing employer registry is unexpectedly empty.'\n  );\n}\n\nfor (const item of existing) {\n  const j = item.json || {};\n\n  const key = clean(j.employer_key).toLowerCase();\n  const name = normalizeName(j.company);\n\n  if (!key || !name) {\n    throw new Error(\n      'Invalid existing employer registry record.'\n    );\n  }\n\n  if (existingKeys.has(key)) {\n    throw new Error(\n      'Duplicate employer key in existing registry: ' + key\n    );\n  }\n\n  existingKeys.add(key);\n  existingNames.add(name);\n}\n\n// ======================================================\n// 3. IDENTIFY GENUINELY NEW EMPLOYERS\n// ======================================================\n\nfor (const item of discovered) {\n\n  const j = item.json || {};\n\n  const key = clean(j.employer_key).toLowerCase();\n  const company = clean(j.company);\n  const normalizedName = normalizeName(company);\n\n  if (!key || !company || !normalizedName) {\n\n    stats.invalid_records++;\n\n    invalid.push({\n      employer_key: key,\n      company\n    });\n\n    continue;\n  }\n\n  // Existing canonical employer key.\n\n  if (existingKeys.has(key)) {\n\n    stats.existing_duplicates++;\n\n    duplicates.push({\n      employer_key: key,\n      company,\n      reason: 'EXISTING_EMPLOYER_KEY'\n    });\n\n    continue;\n  }\n\n  // Existing company under a different employer key.\n\n  if (existingNames.has(normalizedName)) {\n\n    stats.existing_duplicates++;\n\n    duplicates.push({\n      employer_key: key,\n      company,\n      reason: 'EXISTING_COMPANY_NAME'\n    });\n\n    continue;\n  }\n\n  // Duplicate within this discovery execution.\n\n  if (newKeys.has(key)) {\n    stats.discovery_duplicates++;\n    continue;\n  }\n\n  newKeys.add(key);\n  existingNames.add(normalizedName);\n\n  // ====================================================\n  // 4. PREPARE NEW REGISTRY RECORD\n  // ====================================================\n\n  output.push({\n    json: {\n\n      employer_key: key,\n      company,\n\n      website: clean(j.website),\n      careers_url: clean(j.careers_url),\n\n      industry: clean(j.industry),\n      city: clean(j.city),\n      province: clean(j.province),\n\n      priority: asNumber(j.priority),\n\n      preferred_region:\n        asBoolean(j.preferred_region),\n\n      // ATS configuration is assigned by enrichment.\n\n      ats_type: '',\n      board_token: '',\n      api_url: '',\n\n      discovery_source:\n        clean(j.discovery_source),\n\n      discovery_url:\n        clean(j.discovery_url),\n\n      discovery_category:\n        clean(j.discovery_category),\n\n      discovery_year:\n        asNumber(j.discovery_year),\n\n      discovery_score:\n        asNumber(j.discovery_score) ?? 0,\n\n      discovery_rank:\n        asNumber(j.discovery_rank),\n\n      directory_job_count:\n        asNumber(j.directory_job_count),\n\n      directory_count_checked:\n        asDate(j.directory_count_checked),\n\n      profile_checked_at: null,\n\n      hiring_signal:\n        clean(j.hiring_signal) || 'unknown',\n\n      integration_status: 'pending',\n\n      active: true,\n      last_checked: '',\n      job_count: null,\n      consecutive_failures: 0,\n\n      notes: clean(j.notes)\n    }\n  });\n}\n\n// ======================================================\n// 5. COMPLETENESS VERIFICATION\n// ======================================================\n\nstats.new_employers = output.length;\n\nconst accountedFor =\n  stats.existing_duplicates +\n  stats.discovery_duplicates +\n  stats.invalid_records +\n  stats.new_employers;\n\nif (accountedFor !== stats.discovered) {\n  throw new Error(\n    'Employer discovery reconciliation failed.'\n  );\n}\n\n// ======================================================\n// 6. EXECUTION REPORT\n// ======================================================\n\nconsole.log(\n  '=== NEW EMPLOYER DISCOVERY SUMMARY ===',\n  JSON.stringify(stats, null, 2)\n);\n\nconsole.log(\n  '=== NEW EMPLOYERS ===',\n  JSON.stringify(\n    output.map(item => ({\n      employer_key: item.json.employer_key,\n      company: item.json.company,\n      industry: item.json.industry,\n      province: item.json.province,\n      priority: item.json.priority,\n      website: item.json.website\n    })),\n    null,\n    2\n  )\n);\n\nconsole.log(\n  '=== INVALID EMPLOYER RECORDS ===',\n  JSON.stringify(invalid, null, 2)\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1392,
+        16
+      ],
+      "id": "e87c9d3b-9165-4c70-9b21-9dfe0e58b8bd",
+      "name": "Prep New"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst items = $input.all();\n\n// ======================================================\n// CANADIAN TECH EMPLOYER DEDUPLICATION\n// ======================================================\n\nconst preferredProvinces = new Set([\n  'Alberta',\n  'British Columbia',\n  'Saskatchewan'\n]);\n\n// Explicit aliases only.\n// Avoid aggressive fuzzy matching that could\n// accidentally combine unrelated employers.\n\nconst aliases = {\n  hiive: 'clarity',\n  clarityformerlyhiive: 'clarity',\n  colabsoftware: 'colab',\n  colabai: 'colab',\n  orchestrysoftware: 'orchestry',\n  minesensetechnologies: 'minesense',\n  minesensetechnologieslimited: 'minesense',\n  durabletechnologies: 'durable',\n  yocalenetworkcorporation: 'yocale',\n  oxygen8solutions: 'oxygen8',\n  travelai: 'travelai',\n  travelaicom: 'travelai',\n  pavepaveai: 'pave',\n  paveai: 'pave'\n};\n\nconst employers = new Map();\n\nconst stats = {\n  received: items.length,\n\n  deloitte_records: 0,\n  startupsnorth_records: 0,\n\n  invalid_records: 0,\n  duplicate_records: 0,\n  alias_matches: 0,\n\n  combined_source_employers: 0,\n  deloitte_only: 0,\n  startupsnorth_only: 0,\n\n  preferred_provinces: 0,\n  other_provinces: 0,\n  unknown_province: 0,\n  location_conflicts: 0,\n\n  companies_with_roles: 0,\n  companies_without_roles: 0,\n  vacancy_count_unknown: 0,\n\n  priority_energy: 0,\n  priority_environment: 0,\n  priority_general: 0,\n  priority_unknown: 0\n};\n\nconst duplicateAudit = [];\nconst locationAudit = [];\n\n// ======================================================\n// 1. HELPERS\n// ======================================================\n\nfunction clean(value) {\n  return String(value ?? '')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction present(value) {\n  return (\n    value !== null &&\n    value !== undefined &&\n    String(value).trim() !== ''\n  );\n}\n\nfunction first(...values) {\n  return values.find(present) ?? null;\n}\n\nfunction unique(values) {\n  return [...new Set(values.filter(present))];\n}\n\n// ======================================================\n// 2. COMPANY IDENTITY\n// ======================================================\n\nfunction normalizeName(value) {\n  return clean(value)\n    .normalize('NFKD')\n    .replace(/[\\u0300-\\u036f]/g, '')\n    .toLowerCase()\n    .replace(\n      /(?:\\s|,)+(?:incorporated|inc|limited|ltd|corporation|corp|llc|l lp|llp)\\.?$/i,\n      ''\n    )\n    .replace(/&/g, 'and')\n    .replace(/[^a-z0-9]/g, '');\n}\n\nfunction companyKey(value) {\n  const normalized = normalizeName(value);\n\n  return aliases[normalized] || normalized;\n}\n\n// ======================================================\n// 3. INDUSTRY PRIORITY\n// ======================================================\n\nfunction classifyIndustry(industry, summary) {\n  const category = clean(industry);\n  const description = clean(summary);\n\n  const energyPattern =\n    /\\b(?:energy|petroleum|oil and gas|oil & gas|natural gas|solar|wind power|geothermal|electricity|hydrogen|energy storage|battery technology|power grid)\\b/i;\n\n  const environmentalPattern =\n    /\\b(?:conservation|reforestation|biodiversity|environmental|gis|geospatial|ecological|climate|cleantech|clean tech|sustainability|carbon capture|carbon removal)\\b/i;\n\n  if (energyPattern.test(category)) {\n    return 1;\n  }\n\n  if (environmentalPattern.test(category)) {\n    return 2;\n  }\n\n  if (energyPattern.test(description)) {\n    return 1;\n  }\n\n  if (environmentalPattern.test(description)) {\n    return 2;\n  }\n\n  return category ? 3 : null;\n}\n\n// ======================================================\n// 4. MERGE COMPLEMENTARY RECORDS\n// ======================================================\n\nfor (const item of items) {\n  const j = item.json || {};\n\n  const company = clean(j.company);\n  const source = clean(j.discovery_source);\n\n  if (!company) {\n    stats.invalid_records++;\n    continue;\n  }\n\n  if (source === 'Deloitte') {\n    stats.deloitte_records++;\n  }\n\n  if (source === 'StartupsNorth') {\n    stats.startupsnorth_records++;\n  }\n\n  const normalized = normalizeName(company);\n  const key = companyKey(company);\n\n  if (key !== normalized) {\n    stats.alias_matches++;\n  }\n\n  if (!key) {\n    stats.invalid_records++;\n    continue;\n  }\n\n  const location = {\n    city: clean(j.city),\n    province: clean(j.province),\n    source\n  };\n\n  const sourceMetadata = {\n    source,\n    company_name: company,\n    category: j.discovery_category ?? null,\n    year: j.discovery_year ?? null,\n    rank: j.source_rank ?? null,\n    revenue_growth_pct:\n      j.revenue_growth_pct ?? null,\n    discovery_url:\n      j.discovery_url || '',\n    job_count: j.job_count ?? null\n  };\n\n  if (!employers.has(key)) {\n    employers.set(key, {\n      employer_key: key,\n\n      company,\n      company_aliases: [company],\n\n      website: j.website || '',\n      careers_url: j.careers_url || '',\n\n      industry: j.industry || '',\n      company_summary:\n        j.company_summary || '',\n\n      city: location.city,\n      province: location.province,\n      country: 'Canada',\n\n      location_evidence:\n        location.city || location.province\n          ? [location]\n          : [],\n\n      ats_type: j.ats_type || '',\n      board_token: j.board_token || '',\n      api_url: j.api_url || '',\n\n      discovery_sources: [source],\n      discovery_evidence: [sourceMetadata],\n\n      discovery_url:\n        j.discovery_url || '',\n\n      discovery_slug:\n        j.discovery_slug || '',\n\n      discovery_category:\n        j.discovery_category ?? null,\n\n      discovery_year:\n        j.discovery_year ?? null,\n\n      source_rank:\n        j.source_rank ?? null,\n\n      revenue_growth_pct:\n        j.revenue_growth_pct ?? null,\n\n      directory_job_count:\n        source === 'StartupsNorth'\n          ? j.job_count ?? null\n          : null,\n\n      directory_count_checked:\n        source === 'StartupsNorth'\n          ? j.discovery_date ?? null\n          : null,\n\n      location_conflict: false,\n\n      integration_status: 'pending',\n      active: true,\n      last_checked: null,\n\n      // Official ATS vacancy count must be\n      // determined during vacancy retrieval.\n\n      job_count: null,\n      consecutive_failures: 0,\n\n      notes: ''\n    });\n\n    continue;\n  }\n\n  const record = employers.get(key);\n\n  stats.duplicate_records++;\n\n  duplicateAudit.push({\n    employer_key: key,\n    existing_company: record.company,\n    incoming_company: company,\n    source\n  });\n\n  record.company_aliases = unique([\n    ...record.company_aliases,\n    company\n  ]);\n\n  record.discovery_sources = unique([\n    ...record.discovery_sources,\n    source\n  ]);\n\n  record.discovery_evidence.push(\n    sourceMetadata\n  );\n\n  record.website = first(\n    record.website,\n    j.website\n  ) || '';\n\n  record.careers_url = first(\n    record.careers_url,\n    j.careers_url\n  ) || '';\n\n  record.ats_type = first(\n    record.ats_type,\n    j.ats_type\n  ) || '';\n\n  record.board_token = first(\n    record.board_token,\n    j.board_token\n  ) || '';\n\n  record.api_url = first(\n    record.api_url,\n    j.api_url\n  ) || '';\n\n  if (present(j.industry)) {\n    record.industry = j.industry;\n  }\n\n  if (present(j.company_summary)) {\n    record.company_summary = j.company_summary;\n  }\n\n  if (location.city || location.province) {\n    record.location_evidence.push(location);\n  }\n\n  if (\n    record.province &&\n    location.province &&\n    record.province !== location.province\n  ) {\n    record.location_conflict = true;\n  }\n\n  if (\n    !record.province &&\n    location.province\n  ) {\n    record.province = location.province;\n    record.city = location.city;\n  }\n\n  if (!record.city && location.city) {\n    record.city = location.city;\n  }\n\n  if (source === 'Deloitte') {\n    record.discovery_category =\n      j.discovery_category ?? null;\n\n    record.discovery_year =\n      j.discovery_year ?? null;\n\n    record.source_rank =\n      j.source_rank ?? null;\n\n    record.revenue_growth_pct =\n      j.revenue_growth_pct ?? null;\n  }\n\n  if (source === 'StartupsNorth') {\n    record.discovery_url =\n      j.discovery_url || record.discovery_url;\n\n    record.discovery_slug =\n      j.discovery_slug || record.discovery_slug;\n\n    record.directory_job_count =\n      j.job_count ?? null;\n\n    record.directory_count_checked =\n      j.discovery_date ?? null;\n  }\n}\n\n// ======================================================\n// 5. ASSESS EMPLOYER PRIORITY\n// ======================================================\n\nconst output = [];\n\nfor (const record of employers.values()) {\n  const preferredLocation =\n    record.location_evidence.some(location =>\n      preferredProvinces.has(location.province)\n    );\n\n  record.preferred_region =\n    preferredLocation\n      ? true\n      : record.province\n        ? false\n        : null;\n\n  record.priority = classifyIndustry(\n    record.industry,\n    record.company_summary\n  );\n\n  record.discovery_source =\n    record.discovery_sources.join(' | ');\n\n  record.requires_location_verification =\n    !record.province ||\n    record.location_conflict;\n\n  record.requires_industry_verification =\n    !record.industry;\n\n  record.requires_careers_verification =\n    !record.careers_url;\n\n  // Company discovery ranking.\n  // This does not determine job-level eligibility.\n\n  let score = 0;\n\n  if (record.preferred_region === true) {\n    score += 40;\n  }\n\n  if (record.priority === 1) {\n    score += 35;\n\n  } else if (record.priority === 2) {\n    score += 25;\n\n  } else if (record.priority === 3) {\n    score += 15;\n  }\n\n  if (record.discovery_sources.length > 1) {\n    score += 10;\n  }\n\n  if (record.source_rank !== null) {\n    score += 10;\n  }\n\n  if (record.directory_job_count > 0) {\n\n    score += 15;\n\n    // Cap the volume bonus so a large\n    // company cannot dominate solely\n    // because it has many vacancies.\n\n    score += Math.min(\n      10,\n      Math.floor(\n        record.directory_job_count / 5\n      )\n    );\n  }\n\n  record.discovery_score = score;\n\n  if (record.directory_job_count > 0) {\n    record.hiring_signal = 'roles_advertised';\n    stats.companies_with_roles++;\n\n  } else if (record.directory_job_count === 0) {\n    record.hiring_signal = 'no_roles_listed';\n    stats.companies_without_roles++;\n\n  } else {\n    record.hiring_signal = 'unknown';\n    stats.vacancy_count_unknown++;\n  }\n\n  if (record.discovery_sources.length > 1) {\n    stats.combined_source_employers++;\n\n  } else if (\n    record.discovery_sources.includes('Deloitte')\n  ) {\n    stats.deloitte_only++;\n\n  } else if (\n    record.discovery_sources.includes('StartupsNorth')\n  ) {\n    stats.startupsnorth_only++;\n  }\n\n  if (record.preferred_region === true) {\n    stats.preferred_provinces++;\n\n  } else if (\n    record.preferred_region === false\n  ) {\n    stats.other_provinces++;\n\n  } else {\n    stats.unknown_province++;\n  }\n\n  if (record.location_conflict) {\n    stats.location_conflicts++;\n\n    locationAudit.push({\n      company: record.company,\n      locations: record.location_evidence\n    });\n  }\n\n  if (record.priority === 1) {\n    stats.priority_energy++;\n\n  } else if (record.priority === 2) {\n    stats.priority_environment++;\n\n  } else if (record.priority === 3) {\n    stats.priority_general++;\n\n  } else {\n    stats.priority_unknown++;\n  }\n\n  record.notes = [\n    record.discovery_source,\n\n    record.discovery_category\n      ? `Deloitte: ${record.discovery_category}`\n      : '',\n\n    record.source_rank !== null\n      ? `Source rank: ${record.source_rank}`\n      : '',\n\n    record.revenue_growth_pct !== null\n      ? `Growth: ${record.revenue_growth_pct}%`\n      : '',\n\n    record.directory_job_count !== null\n      ? `Advertised roles: ${record.directory_job_count}`\n      : '',\n\n    record.location_conflict\n      ? 'Location verification required'\n      : ''\n  ].filter(Boolean).join(' | ');\n\n  output.push({\n    json: record\n  });\n}\n\n// ======================================================\n// 6. SORT EMPLOYERS\n// ======================================================\n\noutput.sort((a, b) => {\n  const x = a.json;\n  const y = b.json;\n\n  return (\n    y.discovery_score - x.discovery_score ||\n    (y.directory_job_count ?? -1) -\n    (x.directory_job_count ?? -1) ||\n    x.company.localeCompare(y.company)\n  );\n});\n\nfor (let i = 0; i < output.length; i++) {\n  output[i].json.discovery_rank = i + 1;\n}\n\n// ======================================================\n// 7. VALIDATE AND AUDIT\n// ======================================================\n\nstats.unique_employers = output.length;\n\nstats.deduplication_reduction_pct =\n  items.length\n    ? Number(\n        (\n          stats.duplicate_records /\n          items.length * 100\n        ).toFixed(2)\n      )\n    : 0;\n\nif (\n  stats.unique_employers +\n  stats.duplicate_records +\n  stats.invalid_records !==\n  stats.received\n) {\n  throw new Error(\n    'Employer record count reconciliation failed.'\n  );\n}\n\nconsole.log(\n  '=== EMPLOYER DEDUPE RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nconsole.log(\n  '=== EMPLOYER DUPLICATE AUDIT ===',\n  JSON.stringify(duplicateAudit, null, 2)\n);\n\nconsole.log(\n  '=== EMPLOYER LOCATION CONFLICTS ===',\n  JSON.stringify(locationAudit, null, 2)\n);\n\nconsole.log(\n  '=== TOP 30 EMPLOYERS ===',\n  JSON.stringify(\n    output.slice(0, 30).map(item => ({\n      rank: item.json.discovery_rank,\n      company: item.json.company,\n      industry: item.json.industry,\n      province: item.json.province,\n      priority: item.json.priority,\n      advertised_roles:\n        item.json.directory_job_count,\n      score: item.json.discovery_score,\n      sources: item.json.discovery_source\n    })),\n    null,\n    2\n  )\n);\n\nreturn output;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1072,
+        16
+      ],
+      "id": "2aa19a9a-896c-44f2-808d-8f63daa2fdf2",
+      "name": "Dedupe"
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Employer ATS Registry"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {
+            "preferred_region": false,
+            "active": false
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "employer_key",
+              "displayName": "employer_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "website",
+              "displayName": "website",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "careers_url",
+              "displayName": "careers_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "industry",
+              "displayName": "industry",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "city",
+              "displayName": "city",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "province",
+              "displayName": "province",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "priority",
+              "displayName": "priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "preferred_region",
+              "displayName": "preferred_region",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "ats_type",
+              "displayName": "ats_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "board_token",
+              "displayName": "board_token",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "api_url",
+              "displayName": "api_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_source",
+              "displayName": "discovery_source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_url",
+              "displayName": "discovery_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_category",
+              "displayName": "discovery_category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_year",
+              "displayName": "discovery_year",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_score",
+              "displayName": "discovery_score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_rank",
+              "displayName": "discovery_rank",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "directory_job_count",
+              "displayName": "directory_job_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "directory_count_checked",
+              "displayName": "directory_count_checked",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "profile_checked_at",
+              "displayName": "profile_checked_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "hiring_signal",
+              "displayName": "hiring_signal",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "integration_status",
+              "displayName": "integration_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "last_checked",
+              "displayName": "last_checked",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "job_count",
+              "displayName": "job_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "consecutive_failures",
+              "displayName": "consecutive_failures",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1744,
+        16
+      ],
+      "id": "5b092bf9-fe4d-46dc-a465-17bb3781637b",
+      "name": "Insert New"
+    },
+    {
+      "parameters": {
+        "operation": "rowNotExists",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Employer ATS Registry"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "employer_key",
+              "keyValue": "={{ $json.employer_key }}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1568,
+        16
+      ],
+      "id": "c008b200-9f3b-4966-87f0-d33912b095a0",
+      "name": "Check New"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -16,
+        0
+      ],
+      "id": "e7f1d556-83c1-45eb-a877-70ee87ce1576",
+      "name": "Manual"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -16,
+        128
+      ],
+      "id": "588b87da-9a10-4198-b9cb-4986cffad064",
+      "name": "Scheduled"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst items = $input.all();\n\n// ======================================================\n// STARTUPSNORTH EMPLOYER DISCOVERY\n// ======================================================\n\nconst BASE_URL = 'https://startupsnorth.ca';\n\nconst provinceMap = {\n  AB: 'Alberta',\n  BC: 'British Columbia',\n  SK: 'Saskatchewan',\n  MB: 'Manitoba',\n  ON: 'Ontario',\n  QC: 'Quebec',\n  NB: 'New Brunswick',\n  NS: 'Nova Scotia',\n  PE: 'Prince Edward Island',\n  NL: 'Newfoundland and Labrador',\n  NT: 'Northwest Territories',\n  NU: 'Nunavut',\n  YT: 'Yukon'\n};\n\nconst preferredProvinces = new Set([\n  'Alberta',\n  'British Columbia',\n  'Saskatchewan'\n]);\n\nconst stats = {\n  pages_received: items.length,\n  structured_directory_count: 0,\n  company_cards: 0,\n  duplicates: 0,\n  invalid_cards: 0,\n  preferred_provinces: 0,\n  other_provinces: 0,\n  unknown_province: 0,\n  industry_available: 0,\n  companies_with_roles: 0,\n  companies_without_roles: 0,\n  unknown_role_count: 0,\n  total_advertised_roles: 0,\n  priority_energy: 0,\n  priority_environment: 0,\n  priority_general: 0,\n  priority_unknown: 0\n};\n\nconst seen = new Set();\nconst output = [];\n\n// ======================================================\n// 1. TEXT CLEANING\n// ======================================================\n\nfunction clean(value = '') {\n  return String(value ?? '')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&amp;/gi, '&')\n    .replace(/&quot;/gi, '\"')\n    .replace(/&apos;|&#39;|&#x27;/gi, \"'\")\n    .replace(/&nbsp;|&#160;/gi, ' ')\n    .replace(/&lt;/gi, '<')\n    .replace(/&gt;/gi, '>')\n    .replace(/&#x([0-9a-f]+);/gi, (m, n) => {\n      const code = parseInt(n, 16);\n      return code <= 0x10FFFF\n        ? String.fromCodePoint(code)\n        : m;\n    })\n    .replace(/&#(\\d+);/g, (m, n) => {\n      const code = Number(n);\n      return code <= 0x10FFFF\n        ? String.fromCodePoint(code)\n        : m;\n    })\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\n// ======================================================\n// 2. LOCATION NORMALIZATION\n// ======================================================\n\nfunction parseLocation(value) {\n  const location = clean(value);\n\n  if (!location) {\n    return {\n      city: '',\n      province: '',\n      province_code: '',\n      preferred_region: null\n    };\n  }\n\n  const match = location.match(\n    /^(.*),\\s*([A-Z]{2})$/\n  );\n\n  if (match && provinceMap[match[2]]) {\n    const province = provinceMap[match[2]];\n\n    return {\n      city: match[1].trim(),\n      province,\n      province_code: match[2],\n      preferred_region:\n        preferredProvinces.has(province)\n    };\n  }\n\n  for (const [code, province] of \n    Object.entries(provinceMap)) {\n\n    if (\n      location.toLowerCase() ===\n      province.toLowerCase()\n    ) {\n      return {\n        city: '',\n        province,\n        province_code: code,\n        preferred_region:\n          preferredProvinces.has(province)\n      };\n    }\n  }\n\n  return {\n    city: '',\n    province: '',\n    province_code: '',\n    preferred_region: null\n  };\n}\n\n// ======================================================\n// 3. PRELIMINARY INDUSTRY PRIORITY\n// ======================================================\n\nfunction assignPriority(industry) {\n  const value = clean(industry).toLowerCase();\n\n  if (!value) return null;\n\n  const energy =\n    /\\b(?:energy|oil|gas|petroleum|solar|wind|geothermal|battery|power grid|electricity|hydrogen)\\b/i;\n\n  const environmental =\n    /\\b(?:climate|cleantech|clean tech|conservation|environmental|sustainability|gis|geospatial|carbon|reforestation|agtech|agriculture)\\b/i;\n\n  if (energy.test(value)) return 1;\n\n  if (environmental.test(value)) return 2;\n\n  return 3;\n}\n\n// ======================================================\n// 4. STRUCTURED DIRECTORY CROSS-CHECK\n// ======================================================\n\nfunction extractStructuredDirectory(html) {\n  const directory = new Map();\n\n  const scripts =\n    /<script\\b[^>]*type=[\"']application\\/ld\\+json[\"'][^>]*>([\\s\\S]*?)<\\/script>/gi;\n\n  let match;\n\n  while ((match = scripts.exec(html)) !== null) {\n    try {\n      const data = JSON.parse(match[1]);\n\n      const records =\n        data.mainEntity?.itemListElement || [];\n\n      for (const record of records) {\n        const url = String(\n          record.url || ''\n        );\n\n        const slugMatch = url.match(\n          /\\/companies\\/([^/?#]+)\\/?$/\n        );\n\n        if (!slugMatch) continue;\n\n        directory.set(slugMatch[1], {\n          company: clean(record.name),\n          position: record.position ?? null\n        });\n      }\n\n    } catch (error) {\n      console.log(\n        'JSON-LD parsing warning:',\n        error.message\n      );\n    }\n  }\n\n  return directory;\n}\n\n// ======================================================\n// 5. EXTRACT COMPANY CARDS\n// ======================================================\n\nfor (const item of items) {\n\n  const html = String(\n    item.json.data ||\n    item.json.body ||\n    ''\n  );\n\n  if (!html.trim()) {\n    throw new Error(\n      'StartupsNorth returned no HTML.'\n    );\n  }\n\n  const structuredDirectory =\n    extractStructuredDirectory(html);\n\n  stats.structured_directory_count +=\n    structuredDirectory.size;\n\n  const matchedSlugs = new Set();\n\n  const cardRegex =\n    /<a\\b[^>]*href=[\"']\\/companies\\/([^\"'/?#]+)\\/?[\"'][^>]*>([\\s\\S]*?)<\\/a>/gi;\n\n  let match;\n\n  while ((match = cardRegex.exec(html)) !== null) {\n\n    stats.company_cards++;\n\n    const slug = match[1];\n    const card = match[2];\n\n    const titleMatch = card.match(\n      /<h2\\b[^>]*>([\\s\\S]*?)<\\/h2>/i\n    );\n\n    if (!titleMatch) {\n      stats.invalid_cards++;\n      continue;\n    }\n\n    const company = clean(titleMatch[1]);\n\n    if (!company) {\n      stats.invalid_cards++;\n      continue;\n    }\n\n    matchedSlugs.add(slug);\n\n    if (seen.has(slug)) {\n      stats.duplicates++;\n      continue;\n    }\n\n    seen.add(slug);\n\n    // Industry appears immediately after the\n    // company heading when available.\n\n    const industryMatch = card.match(\n      /<\\/h2>\\s*<p\\b[^>]*>([\\s\\S]*?)<\\/p>/i\n    );\n\n    const industry = industryMatch\n      ? clean(industryMatch[1])\n      : '';\n\n    if (industry) {\n      stats.industry_available++;\n    }\n\n    // Preserve optional company descriptions.\n\n    const summaryMatch = card.match(\n      /<p\\b[^>]*class=[\"'][^\"']*line-clamp-2[^\"']*[\"'][^>]*>([\\s\\S]*?)<\\/p>/i\n    );\n\n    const summary = summaryMatch\n      ? clean(summaryMatch[1])\n      : '';\n\n    // Extract visible location.\n\n    const locationMatch = card.match(\n      /<span\\b[^>]*class=[\"'][^\"']*\\btruncate\\b[^\"']*[\"'][^>]*>([\\s\\S]*?)<\\/span>/i\n    );\n\n    const rawLocation = locationMatch\n      ? clean(locationMatch[1])\n      : '';\n\n    const location =\n      parseLocation(rawLocation);\n\n    if (location.preferred_region === true) {\n      stats.preferred_provinces++;\n\n    } else if (\n      location.preferred_region === false\n    ) {\n      stats.other_provinces++;\n\n    } else {\n      stats.unknown_province++;\n    }\n\n    // Extract advertised vacancy count.\n    // Unknown counts remain null.\n\n    const countMatch = card.match(\n      />\\s*([\\d,]+)\\s+roles?\\s*<\\/span>/i\n    );\n\n    let jobCount = null;\n\n    if (countMatch) {\n      jobCount = Number(\n        countMatch[1].replace(/,/g, '')\n      );\n\n    } else if (\n      /No roles listed/i.test(card)\n    ) {\n      jobCount = 0;\n    }\n\n    if (jobCount === null) {\n      stats.unknown_role_count++;\n\n    } else if (jobCount > 0) {\n      stats.companies_with_roles++;\n      stats.total_advertised_roles +=\n        jobCount;\n\n    } else {\n      stats.companies_without_roles++;\n    }\n\n    const priority =\n      assignPriority(industry);\n\n    if (priority === 1) {\n      stats.priority_energy++;\n    } else if (priority === 2) {\n      stats.priority_environment++;\n    } else if (priority === 3) {\n      stats.priority_general++;\n    } else {\n      stats.priority_unknown++;\n    }\n\n    const directoryRecord =\n      structuredDirectory.get(slug);\n\n    output.push({\n      json: {\n        company,\n\n        website: '',\n        careers_url: '',\n\n        industry,\n        company_summary: summary,\n\n        city: location.city,\n        province: location.province,\n        province_code:\n          location.province_code,\n\n        country: 'Canada',\n\n        raw_location: rawLocation,\n\n        preferred_region:\n          location.preferred_region,\n\n        priority,\n\n        ats_type: '',\n        board_token: '',\n        api_url: '',\n\n        discovery_source: 'StartupsNorth',\n\n        discovery_url:\n          `${BASE_URL}/companies/${slug}`,\n\n        discovery_slug: slug,\n\n        directory_position:\n          directoryRecord?.position ?? null,\n\n        discovery_date:\n          new Date().toISOString(),\n\n        integration_status: 'pending',\n\n        active: true,\n\n        last_checked: null,\n\n        // Directory count, not yet verified\n        // against the official employer ATS.\n\n        job_count: jobCount,\n\n        job_count_source: 'StartupsNorth',\n\n        hiring_signal:\n          jobCount > 0\n            ? 'roles_advertised'\n            : jobCount === 0\n              ? 'no_roles_listed'\n              : 'unknown',\n\n        consecutive_failures: 0,\n\n        notes:\n          `StartupsNorth | ` +\n          `${industry || 'Industry unverified'} | ` +\n          `Advertised roles: ${jobCount ?? 'unknown'}`\n      }\n    });\n  }\n\n  // Check whether structured directory entries\n  // have corresponding rendered company cards.\n\n  const missingCards = [];\n\n  for (const [slug, record] of\n    structuredDirectory.entries()) {\n\n    if (!matchedSlugs.has(slug)) {\n      missingCards.push({\n        slug,\n        company: record.company\n      });\n    }\n  }\n\n  if (missingCards.length > 0) {\n    console.log(\n      'DIRECTORY ENTRIES WITHOUT CARDS:',\n      JSON.stringify(missingCards, null, 2)\n    );\n\n    throw new Error(\n      `${missingCards.length} structured ` +\n      `directory entries lack parsed cards.`\n    );\n  }\n}\n\n// ======================================================\n// 6. SORT WITHOUT EXCLUDING COMPANIES\n// ======================================================\n\noutput.sort((a, b) => {\n  const x = a.json;\n  const y = b.json;\n\n  const regionDifference =\n    Number(y.preferred_region === true) -\n    Number(x.preferred_region === true);\n\n  if (regionDifference !== 0) {\n    return regionDifference;\n  }\n\n  const priorityDifference =\n    (x.priority ?? 4) -\n    (y.priority ?? 4);\n\n  if (priorityDifference !== 0) {\n    return priorityDifference;\n  }\n\n  return (\n    (y.job_count ?? -1) -\n    (x.job_count ?? -1)\n  );\n});\n\n// ======================================================\n// 7. EXECUTION AUDIT\n// ======================================================\n\nstats.retained = output.length;\n\nstats.payload_characters =\n  JSON.stringify(output).length;\n\nconsole.log(\n  '=== STARTUPSNORTH DISCOVERY RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nif (!output.length) {\n  throw new Error(\n    'No StartupsNorth employers extracted.'\n  );\n}\n\nreturn output;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        128
+      ],
+      "id": "f90ef6a0-130f-4ed8-a63d-3a4dd94cf71f",
+      "name": "SN Parse"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Deloitte Source": {
+      "main": [
+        [
+          {
+            "node": "Deloitte Extract",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deloitte Extract": {
+      "main": [
+        [
+          {
+            "node": "Deloitte Parse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SN Source": {
+      "main": [
+        [
+          {
+            "node": "SN Parse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deloitte Parse": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Dedupe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Existing": {
+      "main": [
+        [
+          {
+            "node": "Prep New",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep New": {
+      "main": [
+        [
+          {
+            "node": "Check New",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedupe": {
+      "main": [
+        [
+          {
+            "node": "Get Existing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check New": {
+      "main": [
+        [
+          {
+            "node": "Insert New",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual": {
+      "main": [
+        [
+          {
+            "node": "SN Source",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Deloitte Source",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scheduled": {
+      "main": [
+        [
+          {
+            "node": "Deloitte Source",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "SN Source",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SN Parse": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "nodeGroups": [],
+  "tags": []
+}

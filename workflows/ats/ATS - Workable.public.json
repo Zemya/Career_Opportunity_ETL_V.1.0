@@ -1,0 +1,792 @@
+{
+  "name": "ATS - Workable",
+  "nodes": [
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Employer ATS Registry"
+        },
+        "returnAll": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        16,
+        -48
+      ],
+      "id": "06a34bf0-5ad6-45a5-be02-9e77f8e1e201",
+      "name": "Get Employers"
+    },
+    {
+      "parameters": {
+        "jsCode": "const employers = $input.all().map(item => item.json);\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction countBy(rows, field) {\n  const counts = new Map();\n\n  for (const row of rows) {\n    const key = clean(row[field]) || 'UNSPECIFIED';\n\n    counts.set(key, (counts.get(key) || 0) + 1);\n  }\n\n  return Object.fromEntries(\n    [...counts.entries()]\n      .sort((a, b) => b[1] - a[1])\n  );\n}\n\nfunction isActive(value) {\n  return ['true', '1', 'yes'].includes(\n    clean(value).toLowerCase()\n  );\n}\n\nfunction validUrl(value) {\n  return /^https?:\\/\\/[^\\s/]+/i.test(clean(value));\n}\n\nconst activeEmployers = employers.filter(row =>\n  isActive(row.active)\n);\n\nconst seenKeys = new Set();\nconst duplicateKeys = new Set();\n\nfor (const row of employers) {\n  const key = clean(row.employer_key);\n\n  if (!key) continue;\n\n  if (seenKeys.has(key)) {\n    duplicateKeys.add(key);\n  }\n\n  seenKeys.add(key);\n}\n\nconst summary = {\n  total_employers: employers.length,\n\n  unique_employer_keys: seenKeys.size,\n\n  duplicate_employer_keys: [...duplicateKeys],\n\n  missing_employer_key: employers.filter(row =>\n    !clean(row.employer_key)\n  ).length,\n\n  active_employers: activeEmployers.length,\n\n  inactive_or_unspecified: employers.length -\n    activeEmployers.length,\n\n  profile_checked: employers.filter(row =>\n    clean(row.profile_checked_at)\n  ).length,\n\n  website_available: employers.filter(row =>\n    validUrl(row.website)\n  ).length,\n\n  careers_url_available: employers.filter(row =>\n    validUrl(row.careers_url)\n  ).length,\n\n  board_token_available: employers.filter(row =>\n    clean(row.board_token)\n  ).length,\n\n  api_url_available: employers.filter(row =>\n    validUrl(row.api_url)\n  ).length,\n\n  employers_with_failures: employers.filter(row =>\n    Number(row.consecutive_failures || 0) > 0\n  ).length,\n\n  ats_distribution: countBy(employers, 'ats_type'),\n\n  active_ats_distribution: countBy(\n    activeEmployers,\n    'ats_type'\n  ),\n\n  integration_status: countBy(\n    employers,\n    'integration_status'\n  ),\n\n  provincial_distribution: countBy(\n    employers,\n    'province'\n  ),\n\n  industry_distribution: countBy(\n    employers,\n    'industry'\n  ),\n\n  priority_distribution: countBy(\n    employers,\n    'priority'\n  ),\n\n  hiring_signals: countBy(\n    employers,\n    'hiring_signal'\n  )\n};\n\nconsole.log(\n  '=== EMPLOYER REGISTRY AUDIT ===',\n  JSON.stringify(summary, null, 2)\n);\n\nreturn [{ json: summary }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        176,
+        -112
+      ],
+      "id": "8ece2e37-d384-4aab-a299-b704d5a01a62",
+      "name": "Registry Audit"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\n\nconst CONFIG = {\n  ats_type: 'Workable',\n  batch_size: 10,\n  success_cooldown_hours: 24,\n  failure_base_hours: 1,\n  failure_max_hours: 24\n};\n\nconst now = Date.now();\n\nconst stats = {\n  registry_rows: items.length,\n  platform_employers: 0,\n  inactive: 0,\n  missing_employer_key: 0,\n  invalid_board_tokens: 0,\n  cooldown: 0,\n  duplicate_boards: 0,\n  token_conflicts: 0,\n  eligible: 0,\n  selected: 0\n};\n\nconst candidates = [];\nconst seen = new Set();\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction isTrue(value) {\n  return value === true ||\n    /^(true|1|yes)$/i.test(clean(value));\n}\n\nfunction validToken(value) {\n  return /^[a-z0-9][a-z0-9-]{0,62}$/i.test(value) &&\n    !/^(www|apply|api|jobs|careers|j|workable)$/i.test(value);\n}\n\nfunction extractToken(value) {\n  const url = clean(value);\n\n  const patterns = [\n    /^https?:\\/\\/apply\\.workable\\.com\\/api\\/v1\\/widget\\/accounts\\/([^/?#]+)/i,\n    /^https?:\\/\\/www\\.workable\\.com\\/api\\/accounts\\/([^/?#]+)/i,\n    /^https?:\\/\\/apply\\.workable\\.com\\/([^/?#]+)/i,\n    /^https?:\\/\\/([a-z0-9-]+)\\.workable\\.com(?:[/?#]|$)/i\n  ];\n\n  for (const pattern of patterns) {\n    const match = url.match(pattern);\n\n    if (match && validToken(match[1])) {\n      return match[1].toLowerCase();\n    }\n  }\n\n  return '';\n}\n\nfunction checkedTime(value) {\n  const time = Date.parse(value || '');\n\n  return Number.isFinite(time) ? time : 0;\n}\n\nfunction priority(value) {\n  const number = Number(value);\n\n  return Number.isFinite(number) && number > 0\n    ? number\n    : 99;\n}\n\nfor (let i = 0; i < items.length; i++) {\n  const row = items[i].json || {};\n\n  if (\n    clean(row.ats_type).toLowerCase() !==\n    CONFIG.ats_type.toLowerCase()\n  ) {\n    continue;\n  }\n\n  stats.platform_employers++;\n\n  if (!isTrue(row.active)) {\n    stats.inactive++;\n    continue;\n  }\n\n  const employerKey = clean(row.employer_key);\n\n  if (!employerKey) {\n    stats.missing_employer_key++;\n    continue;\n  }\n\n  const storedToken = clean(row.board_token).toLowerCase();\n\n  const careersToken = extractToken(row.careers_url);\n  const apiToken = extractToken(row.api_url);\n\n  const token =\n    careersToken ||\n    apiToken ||\n    (validToken(storedToken) ? storedToken : '');\n\n  if (!validToken(token)) {\n    stats.invalid_board_tokens++;\n    continue;\n  }\n\n  const tokenValues = [\n    careersToken,\n    apiToken,\n    validToken(storedToken) ? storedToken : ''\n  ].filter(Boolean);\n\n  if (new Set(tokenValues).size > 1) {\n    stats.token_conflicts++;\n\n    console.log(\n      'WORKABLE TOKEN CONFLICT',\n      JSON.stringify({\n        company: row.company,\n        stored_token: storedToken,\n        careers_token: careersToken,\n        api_token: apiToken,\n        selected_token: token\n      })\n    );\n  }\n\n  const failures = Math.max(\n    0,\n    Math.floor(Number(row.consecutive_failures) || 0)\n  );\n\n  const lastChecked = checkedTime(row.last_checked);\n\n  const cooldownHours = failures > 0\n    ? Math.min(\n        CONFIG.failure_max_hours,\n        CONFIG.failure_base_hours *\n          Math.pow(2, Math.min(failures - 1, 10))\n      )\n    : CONFIG.success_cooldown_hours;\n\n  if (\n    lastChecked &&\n    now - lastChecked < cooldownHours * 3600000\n  ) {\n    stats.cooldown++;\n    continue;\n  }\n\n  candidates.push({\n    json: {\n      registry_id: row.id,\n      employer_key: employerKey,\n      company: clean(row.company),\n      website: clean(row.website),\n\n      careers_url:\n        clean(row.careers_url) ||\n        `https://apply.workable.com/${token}/`,\n\n      industry: clean(row.industry),\n      city: clean(row.city),\n      province: clean(row.province),\n\n      priority: priority(row.priority),\n      preferred_region: isTrue(row.preferred_region),\n      hiring_signal: clean(row.hiring_signal),\n\n      ats_type: 'Workable',\n      board_token: token,\n\n      api_url:\n        `https://www.workable.com/api/accounts/${token}?details=true`,\n\n      integration_status: clean(row.integration_status),\n      last_checked: row.last_checked || null,\n      consecutive_failures: failures,\n\n      source: 'Employer ATS Registry'\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n}\n\n// Unchecked employers first, then oldest checked.\n// Priority resolves employers with equal check times.\n\ncandidates.sort((a, b) => {\n  const x = a.json;\n  const y = b.json;\n\n  return (\n    checkedTime(x.last_checked) -\n      checkedTime(y.last_checked) ||\n\n    x.priority - y.priority ||\n\n    Number(y.hiring_signal === 'roles_advertised') -\n      Number(x.hiring_signal === 'roles_advertised') ||\n\n    Number(y.preferred_region) -\n      Number(x.preferred_region) ||\n\n    x.company.localeCompare(y.company)\n  );\n});\n\nconst eligible = [];\n\nfor (const candidate of candidates) {\n  const key = candidate.json.board_token;\n\n  if (seen.has(key)) {\n    stats.duplicate_boards++;\n    continue;\n  }\n\n  seen.add(key);\n  eligible.push(candidate);\n}\n\nstats.eligible = eligible.length;\n\nconst output = eligible.slice(0, CONFIG.batch_size);\n\nstats.selected = output.length;\n\nconsole.log(\n  '=== WORKABLE ATS QUEUE ===',\n  JSON.stringify(stats, null, 2)\n);\n\nconsole.log(\n  '=== WORKABLE SELECTED EMPLOYERS ===',\n  JSON.stringify(\n    output.map(item => ({\n      company: item.json.company,\n      board_token: item.json.board_token,\n      api_url: item.json.api_url,\n      priority: item.json.priority\n    })),\n    null,\n    2\n  )\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        176,
+        32
+      ],
+      "id": "21621d5f-399a-4076-a8b0-87dfbd455be6",
+      "name": "ATS Queue"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// ATS PRE-SCREEN\n// Reusable conservative screening for all ATS platforms.\n//\n// Purpose:\n// Reduce downstream execution volume before sending\n// normalized job records to Resume Match.\n//\n// Final eligibility and suitability decisions remain\n// the responsibility of Resume Match.\n// ======================================================\n\nconst items = $input.all();\n\n// ======================================================\n// 1. TITLE SCREENING PATTERNS\n// ======================================================\n\nconst EARLY_CAREER =\n  /\\b(?:junior|jr|associate|graduate|entry[- ]level|early careers?|new grad|trainee|intern(?:ship)?)\\b/i;\n\nconst SENIORITY =\n  /\\b(?:senior|sr|principal|staff|distinguished|director|vice president|vp|chief|head of|architect|manager|lead)\\b/i;\n\nconst TECHNICAL_EXCEPTION =\n  /\\btechnical account manager\\b/i;\n\nconst TECHNICAL_SIGNAL =\n  /\\b(?:software|developer|programmer|engineer(?:ing)?|data|analytics|analyst|database|sql|business intelligence|technical|systems?|application|implementation|integration|qa|quality assurance|test(?:er|ing)?|devops|product owner|gis|geospatial|information technology|it support|it analyst|cybersecurity|security|support|platform|cloud|reporting|automation|scientist|consultant)\\b/i;\n\nconst UNRELATED_CAREER =\n  /\\b(?:account executive|account manager|business development|sales development|sales representative|sales associate|customer success manager|client success manager|marketing|growth marketing|demand generation|brand design|recruiter|talent acquisition|human resources|accountant|bookkeeper|tax analyst|commercial counsel|legal operations|proposal writer|medical biller|financial planning|fp&a|finance manager)\\b/i;\n\n// ======================================================\n// 2. DIAGNOSTICS\n// ======================================================\n\nconst stats = {\n  received: items.length,\n\n  missing_title: 0,\n\n  rejected_seniority: 0,\n\n  rejected_unrelated: 0,\n\n  early_career_exceptions: 0,\n\n  technical_exceptions: 0,\n\n  retained_technical: 0,\n\n  retained_uncertain: 0,\n\n  retained_total: 0,\n\n  input_payload_characters: 0,\n\n  output_payload_characters: 0,\n\n  job_reduction_pct: 0,\n\n  payload_reduction_pct: 0\n};\n\nstats.input_payload_characters =\n  JSON.stringify(\n    items.map(item => item.json)\n  ).length;\n\nconst output = [];\n\nconst excluded = [];\n\n// ======================================================\n// 3. SCREEN NORMALIZED JOBS\n// ======================================================\n\nfor (let i = 0; i < items.length; i++) {\n\n  const job = items[i].json || {};\n\n  const title = String(job.title || '').trim();\n\n  if (!title) {\n    stats.missing_title++;\n    continue;\n  }\n\n  const earlyCareer =\n    EARLY_CAREER.test(title);\n\n  const seniority =\n    SENIORITY.test(title);\n\n  const technical =\n    TECHNICAL_SIGNAL.test(title);\n\n  const unrelated =\n    UNRELATED_CAREER.test(title);\n\n  const technicalException =\n    TECHNICAL_EXCEPTION.test(title);\n\n  // For technical account management roles,\n  // remove only the manager-related exception.\n  // Explicit seniority remains subject to screening.\n\n  const remainingSeniority = technicalException\n    ? SENIORITY.test(\n        title.replace(\n          TECHNICAL_EXCEPTION,\n          'Technical Support'\n        )\n      )\n    : seniority;\n\n  // --------------------------------------------------\n  // SENIORITY SCREEN\n  // --------------------------------------------------\n\n  if (remainingSeniority && !earlyCareer) {\n\n    stats.rejected_seniority++;\n\n    excluded.push({\n      company: job.company,\n      title,\n      reason: 'seniority'\n    });\n\n    continue;\n  }\n\n  if (earlyCareer && seniority) {\n    stats.early_career_exceptions++;\n  }\n\n  if (technicalException) {\n    stats.technical_exceptions++;\n  }\n\n  // --------------------------------------------------\n  // CLEARLY UNRELATED CAREERS\n  // --------------------------------------------------\n\n  // Preserve hybrid technical roles even when\n  // sales, marketing or account management\n  // terminology appears in the title.\n\n  if (\n    unrelated &&\n    !technical &&\n    !technicalException\n  ) {\n\n    stats.rejected_unrelated++;\n\n    excluded.push({\n      company: job.company,\n      title,\n      reason: 'unrelated_career'\n    });\n\n    continue;\n  }\n\n  // --------------------------------------------------\n  // RETAIN JOBS FOR DOWNSTREAM ASSESSMENT\n  // --------------------------------------------------\n\n  if (technical || technicalException) {\n    stats.retained_technical++;\n  } else {\n    stats.retained_uncertain++;\n  }\n\n  output.push({\n    json: {\n      ...job,\n\n      ats_prescreen_status: 'Passed',\n\n      ats_prescreen_match:\n        technical || technicalException\n          ? 'technical_signal'\n          : 'uncertain_review',\n\n      ats_prescreen_early_career: earlyCareer,\n\n      screening_stage: 'ats_prescreened'\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n}\n\n// ======================================================\n// 4. EXECUTION EFFICIENCY\n// ======================================================\n\nstats.retained_total = output.length;\n\nstats.output_payload_characters =\n  JSON.stringify(\n    output.map(item => item.json)\n  ).length;\n\nif (stats.received > 0) {\n\n  stats.job_reduction_pct = Number(\n    (\n      (stats.received - output.length) /\n      stats.received * 100\n    ).toFixed(2)\n  );\n}\n\nif (stats.input_payload_characters > 0) {\n\n  stats.payload_reduction_pct = Number(\n    (\n      (\n        stats.input_payload_characters -\n        stats.output_payload_characters\n      ) /\n      stats.input_payload_characters * 100\n    ).toFixed(2)\n  );\n}\n\n// ======================================================\n// 5. AUDIT LOGGING\n// ======================================================\n\nconsole.log(\n  '=== ATS PRE-SCREEN RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nconsole.log(\n  '=== ATS RETAINED JOBS ===',\n  JSON.stringify(\n    output.map(item => ({\n      company: item.json.company,\n      title: item.json.title,\n      location: item.json.location,\n      workplace: item.json.workplace_type,\n      salary: item.json.salary\n    })),\n    null,\n    2\n  )\n);\n\nconsole.log(\n  '=== ATS EXCLUDED TITLES ===',\n  JSON.stringify(excluded, null, 2)\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        848,
+        160
+      ],
+      "id": "16eb61a2-2526-493e-aacb-4612a32b1d9d",
+      "name": "ATS Pre-Screen"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// PREPARE ATS JOB QUEUE\n// Prepare normalized jobs for persistent local storage.\n// ======================================================\n\nconst items = $input.all();\n\nconst output = [];\nconst seen = new Set();\n\nconst queuedAt = new Date().toISOString();\n\nconst stats = {\n  received: items.length,\n  invalid_jobs: 0,\n  duplicates_within_execution: 0,\n  prepared: 0,\n  payload_characters: 0\n};\n\nfor (let i = 0; i < items.length; i++) {\n\n  const job = items[i].json || {};\n\n  const title = String(job.title || '').trim();\n\n  const company = String(job.company || '').trim();\n\n  const jobUrl = String(job.job_url || '')\n    .trim()\n    .split('?')[0]\n    .split('#')[0]\n    .replace(/\\/+$/, '');\n\n  if (\n    !title ||\n    !company ||\n    !/^https?:\\/\\/[^\\s/]+/i.test(jobUrl)\n  ) {\n    stats.invalid_jobs++;\n    continue;\n  }\n\n  // Use the canonical posting URL as the\n  // persistent queue identifier.\n\n  const jobKey = jobUrl;\n\n  if (seen.has(jobKey)) {\n    stats.duplicates_within_execution++;\n    continue;\n  }\n\n  seen.add(jobKey);\n\n  const payload = {\n    ...job,\n    job_url: jobUrl,\n    job_key: jobKey\n  };\n\n  const payloadJson = JSON.stringify(payload);\n\n  output.push({\n    json: {\n      job_key: jobKey,\n\n      employer_key:\n        String(job.employer_key || '').trim(),\n\n      company,\n\n      title,\n\n      job_url: jobUrl,\n\n      source:\n        String(job.source || 'ATS').trim(),\n\n      payload_json: payloadJson,\n\n      status: 'pending',\n\n      queued_at: queuedAt,\n\n      processed_at: null,\n\n      attempt_count: 0,\n\n      last_error: ''\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n\n  stats.payload_characters += payloadJson.length;\n}\n\nstats.prepared = output.length;\n\nconsole.log(\n  '=== PREPARE JOB QUEUE RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1072,
+        160
+      ],
+      "id": "b21020be-4adb-4fb1-b306-59a25f39d17a",
+      "name": "Prepare Job Queue"
+    },
+    {
+      "parameters": {
+        "operation": "rowNotExists",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "ATS Job Queue"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "job_key",
+              "keyValue": "={{ $json.job_key }}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1296,
+        160
+      ],
+      "id": "53036564-1b1e-41c4-acfe-7581a48e09c7",
+      "name": "Check New Jobs"
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "ATS Job Queue"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "job_key",
+              "displayName": "job_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "employer_key",
+              "displayName": "employer_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "title",
+              "displayName": "title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "job_url",
+              "displayName": "job_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "payload_json",
+              "displayName": "payload_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "queued_at",
+              "displayName": "queued_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "processed_at",
+              "displayName": "processed_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "attempt_count",
+              "displayName": "attempt_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "last_error",
+              "displayName": "last_error",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1504,
+        160
+      ],
+      "id": "76301750-f5b5-4aec-85d2-be6fec25e506",
+      "name": "Insert New Jobs"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\n\nconst registry = new Map(\n  $('Get Employers').all().map(item => [\n    String(item.json.employer_key || '').trim(),\n    item.json\n  ])\n);\n\nconst checkedAt = new Date().toISOString();\n\nconst output = [];\nconst failedEmployers = [];\n\nconst stats = {\n  employer_responses: items.length,\n  successful_retrievals: 0,\n  failed_retrievals: 0,\n  empty_boards: 0,\n  jobs_received: 0,\n  unmatched_employers: 0,\n  incomplete_responses: 0,\n  registry_updates: 0\n};\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction parseBody(response) {\n  const body = response.body ?? response.data ?? response;\n\n  if (typeof body === 'string') {\n    try {\n      return JSON.parse(body);\n    } catch {\n      return null;\n    }\n  }\n\n  return body;\n}\n\nfunction extractJobs(body, platform) {\n  switch (platform) {\n    case 'lever':\n      return Array.isArray(body) ? body : null;\n\n    case 'ashby':\n    case 'greenhouse':\n    case 'workable':\n      return Array.isArray(body?.jobs)\n        ? body.jobs\n        : null;\n\n    case 'bamboohr':\n      return Array.isArray(body?.result)\n        ? body.result\n        : null;\n\n    default:\n      return null;\n  }\n}\n\nfunction validJob(job, platform) {\n  if (!job || typeof job !== 'object') {\n    return false;\n  }\n\n  if (platform === 'workable') {\n    return Boolean(clean(job.shortcode));\n  }\n\n  return Boolean(clean(job.id));\n}\n\nfor (let i = 0; i < items.length; i++) {\n  const response = items[i].json || {};\n\n  let employer;\n\n  try {\n    employer = $('ATS Queue').itemMatching(i).json;\n  } catch {\n    stats.unmatched_employers++;\n    continue;\n  }\n\n  const employerKey = clean(employer.employer_key);\n  const original = registry.get(employerKey);\n\n  if (!employerKey || !original) {\n    stats.unmatched_employers++;\n    continue;\n  }\n\n  const platform = clean(employer.ats_type).toLowerCase();\n\n  const status = Number(\n    response.statusCode ??\n    response.status ??\n    0\n  );\n\n  const body = parseBody(response);\n  const jobs = extractJobs(body, platform);\n\n  const validStatus =\n    status === 0 ||\n    (status >= 200 && status < 300);\n\n  let incomplete = false;\n\n  if (Array.isArray(jobs)) {\n    incomplete = jobs.some(\n      job => !validJob(job, platform)\n    );\n\n    if (\n      platform === 'bamboohr' &&\n      body?.meta?.totalCount != null\n    ) {\n      const expected = Number(body.meta.totalCount);\n\n      if (\n        Number.isFinite(expected) &&\n        expected !== jobs.length\n      ) {\n        incomplete = true;\n      }\n    }\n\n    if (\n      platform === 'greenhouse' &&\n      body?.meta?.total != null\n    ) {\n      const expected = Number(body.meta.total);\n\n      if (\n        Number.isFinite(expected) &&\n        expected !== jobs.length\n      ) {\n        incomplete = true;\n      }\n    }\n  }\n\n  if (incomplete) {\n    stats.incomplete_responses++;\n  }\n\n  const success =\n    !response.error &&\n    validStatus &&\n    Array.isArray(jobs) &&\n    !incomplete;\n\n  let jobCount;\n  let consecutiveFailures;\n\n  if (success) {\n    jobCount = jobs.length;\n    consecutiveFailures = 0;\n\n    stats.successful_retrievals++;\n    stats.jobs_received += jobCount;\n\n    if (jobCount === 0) {\n      stats.empty_boards++;\n    }\n  } else {\n    jobCount = original.job_count ?? null;\n\n    consecutiveFailures =\n      Math.max(\n        0,\n        Number(original.consecutive_failures) || 0\n      ) + 1;\n\n    stats.failed_retrievals++;\n\n    failedEmployers.push({\n      company: employer.company,\n      employer_key: employerKey,\n      ats_type: employer.ats_type,\n      api_url: employer.api_url,\n      http_status: status || null,\n      consecutive_failures: consecutiveFailures,\n\n      reason: response.error?.message ||\n        (\n          incomplete\n            ? 'Incomplete listing response'\n            : 'Unexpected response structure or HTTP status'\n        )\n    });\n  }\n\n  output.push({\n    json: {\n      employer_key: employerKey,\n      api_url: employer.api_url,\n      last_checked: checkedAt,\n      job_count: jobCount,\n      consecutive_failures: consecutiveFailures\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n}\n\nstats.registry_updates = output.length;\n\nconsole.log(\n  '=== ATS REGISTRY UPDATE SUMMARY ===',\n  JSON.stringify(stats, null, 2)\n);\n\nif (failedEmployers.length > 0) {\n  console.log(\n    '=== FAILED ATS EMPLOYERS ===',\n    JSON.stringify(failedEmployers, null, 2)\n  );\n}\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        624,
+        32
+      ],
+      "id": "d3810153-dd63-4776-8f42-6fb74d94bd82",
+      "name": "Prepare Registry Updates"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Employer ATS Registry"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "employer_key",
+              "keyValue": "={{ $json.employer_key }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {
+            "preferred_region": false,
+            "active": false
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "employer_key",
+              "displayName": "employer_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "website",
+              "displayName": "website",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "careers_url",
+              "displayName": "careers_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "industry",
+              "displayName": "industry",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "city",
+              "displayName": "city",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "province",
+              "displayName": "province",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "priority",
+              "displayName": "priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "preferred_region",
+              "displayName": "preferred_region",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "ats_type",
+              "displayName": "ats_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "board_token",
+              "displayName": "board_token",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "api_url",
+              "displayName": "api_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_source",
+              "displayName": "discovery_source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_url",
+              "displayName": "discovery_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_category",
+              "displayName": "discovery_category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_year",
+              "displayName": "discovery_year",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_score",
+              "displayName": "discovery_score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_rank",
+              "displayName": "discovery_rank",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "directory_job_count",
+              "displayName": "directory_job_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "directory_count_checked",
+              "displayName": "directory_count_checked",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "profile_checked_at",
+              "displayName": "profile_checked_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "hiring_signal",
+              "displayName": "hiring_signal",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "integration_status",
+              "displayName": "integration_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "last_checked",
+              "displayName": "last_checked",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "job_count",
+              "displayName": "job_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "consecutive_failures",
+              "displayName": "consecutive_failures",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        848,
+        32
+      ],
+      "id": "ffb9386f-3fa7-4a9e-bb09-da957d1de928",
+      "name": "Update Registry"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "triggerAtMinute": 40
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -176,
+        -112
+      ],
+      "id": "dc312d00-ab6d-4690-9cfa-a44974bad486",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -176,
+        48
+      ],
+      "id": "6b396b3a-fd1b-4b7b-986a-746343892bcd",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.api_url }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        400,
+        32
+      ],
+      "id": "cfed1850-ca6b-4fb1-a1f4-fb89a188e0c7",
+      "name": "Workable Jobs",
+      "retryOnFail": true,
+      "alwaysOutputData": false,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// WORKABLE NORMALIZE\n// Employer ATS Registry → Normalized Job Records\n// ======================================================\n\nconst items = $input.all();\n\nconst output = [];\nconst seen = new Set();\nconst failedEmployers = [];\n\nconst stats = {\n  employer_responses: items.length,\n  successful_employers: 0,\n  failed_employers: 0,\n  unmatched_employers: 0,\n  jobs_received: 0,\n  invalid_jobs: 0,\n  duplicate_jobs: 0,\n  missing_descriptions: 0,\n  salaries_missing: 0,\n  salaries_requiring_review: 0,\n  remote_jobs: 0,\n  hybrid_jobs: 0,\n  onsite_jobs: 0,\n  unknown_workplace: 0,\n  normalized: 0,\n  payload_characters: 0\n};\n\n// ======================================================\n// 1. HELPERS\n// ======================================================\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction unique(values) {\n  const seenValues = new Set();\n\n  return values.filter(value => {\n    const key = clean(value).toLowerCase();\n\n    if (!key || seenValues.has(key)) {\n      return false;\n    }\n\n    seenValues.add(key);\n\n    return true;\n  });\n}\n\nfunction decodeHtml(value) {\n  const entities = {\n    nbsp: ' ',\n    amp: '&',\n    quot: '\"',\n    apos: \"'\",\n    lt: '<',\n    gt: '>',\n    ndash: '–',\n    mdash: '—',\n    bull: '•',\n    rsquo: '’',\n    lsquo: '‘',\n    rdquo: '”',\n    ldquo: '“',\n    hellip: '…'\n  };\n\n  return clean(value)\n\n    .replace(/&#x([0-9a-f]+);/gi, (match, n) => {\n      const code = parseInt(n, 16);\n\n      return code >= 0 && code <= 0x10FFFF\n        ? String.fromCodePoint(code)\n        : match;\n    })\n\n    .replace(/&#(\\d+);/g, (match, n) => {\n      const code = Number(n);\n\n      return code >= 0 && code <= 0x10FFFF\n        ? String.fromCodePoint(code)\n        : match;\n    })\n\n    .replace(/&([a-z]+);/gi, (match, name) =>\n      entities[name.toLowerCase()] ?? match\n    );\n}\n\nfunction htmlToText(value) {\n  if (!value) return '';\n\n  let text = String(value);\n\n  if (\n    !/<[a-z][^>]*>/i.test(text) &&\n    /&lt;[a-z]/i.test(text)\n  ) {\n    text = decodeHtml(text);\n  }\n\n  return decodeHtml(\n    text\n      .replace(\n        /<(script|style)\\b[^>]*>[\\s\\S]*?<\\/\\1>/gi,\n        ''\n      )\n      .replace(/<!--[\\s\\S]*?-->/g, '')\n      .replace(/<br\\s*\\/?>/gi, '\\n')\n      .replace(/<li\\b[^>]*>/gi, '\\n• ')\n      .replace(\n        /<\\/(?:p|div|li|h[1-6]|ul|ol|tr|section)>/gi,\n        '\\n'\n      )\n      .replace(/<[^>]+>/g, '')\n  )\n    .replace(/\\r/g, '')\n    .replace(/[ \\t]+/g, ' ')\n    .replace(/ *\\n */g, '\\n')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\nfunction parseBody(response) {\n  const body = response.body ?? response.data ?? response;\n\n  if (typeof body === 'string') {\n    try {\n      return JSON.parse(body);\n    } catch {\n      return null;\n    }\n  }\n\n  return body;\n}\n\nfunction validUrl(value) {\n  return /^https?:\\/\\/[^/\\s?#]+(?:[/?#]|$)/i.test(\n    clean(value)\n  );\n}\n\nfunction formatLocation(location) {\n  if (typeof location === 'string') {\n    return clean(location);\n  }\n\n  if (!location || typeof location !== 'object') {\n    return '';\n  }\n\n  return unique([\n    clean(location.city),\n\n    clean(\n      location.region ||\n      location.state ||\n      location.province\n    ),\n\n    clean(\n      location.country ||\n      location.country_name ||\n      location.countryName\n    )\n  ]).join(', ');\n}\n\n// ======================================================\n// 2. DESCRIPTION\n// ======================================================\n\nfunction buildDescription(job) {\n  const parts = [];\n  const seenParts = new Set();\n\n  function add(label, value) {\n    const text = htmlToText(value);\n\n    if (!text || seenParts.has(text)) {\n      return;\n    }\n\n    seenParts.add(text);\n\n    parts.push(\n      label ? `${label}\\n${text}` : text\n    );\n  }\n\n  add('', job.description);\n  add('Requirements', job.requirements);\n  add('Qualifications', job.qualifications);\n  add('Benefits', job.benefits);\n\n  return parts.join('\\n\\n');\n}\n\n// ======================================================\n// 3. WORKPLACE CLASSIFICATION\n// ======================================================\n\nfunction getWorkplace(job) {\n  const raw = clean(\n    job.workplace_type ||\n    job.workplaceType\n  )\n    .toLowerCase()\n    .replace(/[_-]/g, ' ');\n\n  if (/\\bhybrid\\b/.test(raw)) {\n    return 'Hybrid';\n  }\n\n  if (/\\bremote\\b/.test(raw)) {\n    return 'Remote';\n  }\n\n  if (\n    /\\bon\\s?site\\b|\\bin\\s?person\\b/.test(raw)\n  ) {\n    return 'Onsite';\n  }\n\n  if (job.telecommuting === true) {\n    return 'Remote';\n  }\n\n  // A false telecommuting flag alone does not\n  // establish whether a position is hybrid or onsite.\n\n  return 'Unknown';\n}\n\n// ======================================================\n// 4. SALARY EVIDENCE\n// ======================================================\n\nfunction extractSalaryEvidence(description) {\n  const evidence = [];\n\n  for (const line of description.split('\\n')) {\n    const text = clean(line);\n\n    if (!text) continue;\n\n    const salarySignal =\n      /\\b(?:salary|compensation|base pay|pay range|hourly rate|annual pay|pay scale|remuneration)\\b/i;\n\n    const amountSignal =\n      /(?:CAD|USD|GBP|EUR|C\\$|US\\$|\\$)\\s*\\d[\\d,.]*(?:\\s*k)?\\b/i;\n\n    const rangeSignal =\n      /\\b\\d{2,3}[,.]\\d{3}\\s*(?:–|—|-|to)\\s*\\d{2,3}[,.]\\d{3}\\b/i;\n\n    if (\n      salarySignal.test(text) ||\n      amountSignal.test(text) ||\n      rangeSignal.test(text)\n    ) {\n      evidence.push(text);\n    }\n  }\n\n  return unique(evidence);\n}\n\n// ======================================================\n// 5. PROCESS EMPLOYER RESPONSES\n// ======================================================\n\nfor (let i = 0; i < items.length; i++) {\n  const response = items[i].json || {};\n\n  let employer;\n\n  try {\n    employer = $('ATS Queue').itemMatching(i).json;\n  } catch {\n    stats.unmatched_employers++;\n    continue;\n  }\n\n  const body = parseBody(response);\n\n  const status = Number(\n    response.statusCode ??\n    response.status ??\n    0\n  );\n\n  const validStatus =\n    status === 0 ||\n    (status >= 200 && status < 300);\n\n  if (\n    response.error ||\n    !validStatus ||\n    !Array.isArray(body?.jobs)\n  ) {\n    stats.failed_employers++;\n\n    failedEmployers.push({\n      company: employer.company,\n      board_token: employer.board_token,\n      http_status: status || null,\n\n      reason:\n        response.error?.message ||\n        'Invalid Workable response'\n    });\n\n    continue;\n  }\n\n  stats.successful_employers++;\n  stats.jobs_received += body.jobs.length;\n\n  // ====================================================\n  // 6. PROCESS INDIVIDUAL JOBS\n  // ====================================================\n\n  for (const job of body.jobs) {\n    if (!job || typeof job !== 'object') {\n      stats.invalid_jobs++;\n      continue;\n    }\n\n    const jobId = clean(job.shortcode);\n    const title = clean(job.title);\n\n    const company =\n      clean(employer.company) ||\n      clean(body.name);\n\n    if (!jobId || !title || !company) {\n      stats.invalid_jobs++;\n      continue;\n    }\n\n    const identity =\n      `workable:${jobId.toUpperCase()}`;\n\n    if (seen.has(identity)) {\n      stats.duplicate_jobs++;\n      continue;\n    }\n\n    // Preserve the public posting URL.\n\n    const jobUrl = [\n      job.shortlink,\n      job.url,\n      `https://apply.workable.com/j/${encodeURIComponent(jobId)}`\n    ].map(clean).find(validUrl);\n\n    const applyUrl = [\n      job.application_url,\n      job.apply_url,\n      jobUrl\n    ].map(clean).find(validUrl);\n\n    if (!jobUrl) {\n      stats.invalid_jobs++;\n      continue;\n    }\n\n    seen.add(identity);\n\n    const description = buildDescription(job);\n\n    if (!description) {\n      stats.missing_descriptions++;\n    }\n\n    // ==================================================\n    // 7. LOCATION\n    // ==================================================\n\n    const primaryLocation = formatLocation({\n      city: job.city,\n      state: job.state,\n      country: job.country\n    });\n\n    const advertisedLocations = Array.isArray(job.locations)\n      ? job.locations\n          .filter(location => location?.hidden !== true)\n          .map(formatLocation)\n      : [];\n\n    const locations = unique([\n      primaryLocation,\n      ...advertisedLocations\n    ]);\n\n    const workplace = getWorkplace(job);\n\n    if (workplace === 'Remote') {\n      stats.remote_jobs++;\n    } else if (workplace === 'Hybrid') {\n      stats.hybrid_jobs++;\n    } else if (workplace === 'Onsite') {\n      stats.onsite_jobs++;\n    } else {\n      stats.unknown_workplace++;\n    }\n\n    const remote =\n      workplace === 'Remote'\n        ? true\n        : workplace === 'Unknown'\n          ? null\n          : false;\n\n    // ==================================================\n    // 8. COMPENSATION\n    // ==================================================\n\n    const salaryEvidence =\n      extractSalaryEvidence(description);\n\n    // The public Workable response does not guarantee\n    // a structured salary amount or currency.\n\n    const salaryRaw =\n      typeof job.salary === 'object' &&\n      job.salary !== null\n        ? JSON.stringify(job.salary)\n        : clean(job.salary);\n\n    if (salaryRaw) {\n      salaryEvidence.unshift(salaryRaw);\n    }\n\n    const salaryStatus =\n      salaryEvidence.length > 0\n        ? 'description_review'\n        : 'missing';\n\n    if (salaryEvidence.length > 0) {\n      stats.salaries_requiring_review++;\n    } else {\n      stats.salaries_missing++;\n    }\n\n    // ==================================================\n    // 9. NORMALIZED OUTPUT\n    // ==================================================\n\n    output.push({\n      json: {\n        job_id: jobId,\n        posting_id: jobId,\n\n        requisition_id:\n          clean(job.code) || null,\n\n        title,\n        company,\n\n        job_url: jobUrl,\n        apply_url: applyUrl || jobUrl,\n\n        description,\n\n        location: locations.join(' | '),\n        locations,\n\n        country: clean(job.country),\n        city: clean(job.city),\n        state: clean(job.state),\n\n        workplace_type: workplace,\n        remote,\n\n        requires_remote_eligibility_verification:\n          workplace === 'Remote' ||\n          workplace === 'Unknown',\n\n        employment_type:\n          clean(job.employment_type),\n\n        experience_level:\n          clean(job.experience),\n\n        education_level:\n          clean(job.education),\n\n        posted_date:\n          clean(job.published_on) || null,\n\n        created_date:\n          clean(job.created_at) || null,\n\n        updated_date:\n          clean(job.updated_at) || null,\n\n        department: clean(job.department),\n        team: clean(job.team),\n\n        job_function: clean(job.function),\n        job_industry: clean(job.industry),\n\n        salary: null,\n        salary_min: null,\n        salary_max: null,\n        salary_currency: null,\n        salary_period: null,\n        salary_ranges: [],\n\n        salary_raw: salaryRaw || null,\n        salary_evidence: unique(salaryEvidence),\n\n        salary_status: salaryStatus,\n        requires_salary_verification: true,\n\n        employer_key:\n          employer.employer_key,\n\n        registry_id:\n          employer.registry_id,\n\n        board_token:\n          employer.board_token,\n\n        industry:\n          employer.industry || '',\n\n        industry_priority:\n          employer.priority ?? 99,\n\n        employer_province:\n          employer.province || '',\n\n        source: 'Workable',\n\n        source_method:\n          'public_job_board_api',\n\n        screening_stage:\n          'normalized',\n\n        parse_status:\n          description\n            ? 'OK'\n            : 'MISSING_DESCRIPTION'\n      },\n\n      pairedItem: {\n        item: i\n      }\n    });\n  }\n}\n\n// ======================================================\n// 10. EXECUTION SUMMARY\n// ======================================================\n\nstats.normalized = output.length;\n\nstats.payload_characters =\n  JSON.stringify(output).length;\n\nconsole.log(\n  '=== WORKABLE NORMALIZE RESULTS ===',\n  JSON.stringify(stats, null, 2)\n);\n\nif (failedEmployers.length > 0) {\n  console.log(\n    '=== FAILED WORKABLE EMPLOYERS ===',\n    JSON.stringify(failedEmployers, null, 2)\n  );\n}\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        624,
+        160
+      ],
+      "id": "e6e08dae-72d8-45a9-a592-179c3feaa064",
+      "name": "Workable Normalize"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Get Employers": {
+      "main": [
+        [
+          {
+            "node": "ATS Queue",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Registry Audit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ATS Queue": {
+      "main": [
+        [
+          {
+            "node": "Workable Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ATS Pre-Screen": {
+      "main": [
+        [
+          {
+            "node": "Prepare Job Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Job Queue": {
+      "main": [
+        [
+          {
+            "node": "Check New Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check New Jobs": {
+      "main": [
+        [
+          {
+            "node": "Insert New Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Registry Updates": {
+      "main": [
+        [
+          {
+            "node": "Update Registry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get Employers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Get Employers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Workable Jobs": {
+      "main": [
+        [
+          {
+            "node": "Prepare Registry Updates",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Workable Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Workable Normalize": {
+      "main": [
+        [
+          {
+            "node": "ATS Pre-Screen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "nodeGroups": [],
+  "tags": []
+}

@@ -1,0 +1,220 @@
+{
+  "name": "Baserow Delivery",
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -240,
+        96
+      ],
+      "id": "f4396ca8-a508-40e9-b146-8027ccb4b00f",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "authentication": "databaseToken",
+        "tableId": 0,
+        "returnAll": true,
+        "additionalOptions": {}
+      },
+      "type": "n8n-nodes-base.baserow",
+      "typeVersion": 1.1,
+      "position": [
+        256,
+        -16
+      ],
+      "id": "d881f1c0-9a77-4a73-9fd8-0aa1201a9534",
+      "name": "Get Baserow Jobs",
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// COETL - JOB RESULTS DELIVERY v1.0\n//\n// Deliver newly classified Apply and Consider jobs.\n// Preserve historical records in local Data Tables.\n// Prevent duplicate Baserow insertions.\n// Protect manually edited application statuses and notes.\n//\n// Fresh installation baseline (set cutoffs for migrated data)\n// ======================================================\n\nconst CONFIG = {\n  apply_cutoff_id: 0,\n  consider_cutoff_id: 0\n};\n\nconst applyJobs = $('Get Apply').all();\nconst considerJobs = $('Get Consider').all();\nconst existingRows = $input.all();\n\nconst output = [];\n\nconst existingKeys = new Set();\nconst existingUrls = new Set();\n\nconst invalidJobs = [];\n\nconst stats = {\n  apply_received: 0,\n  consider_received: 0,\n\n  historical_apply_skipped: 0,\n  historical_consider_skipped: 0,\n\n  baserow_existing_rows: 0,\n  baserow_empty_rows: 0,\n\n  invalid_jobs: 0,\n\n  duplicates_by_key: 0,\n  duplicates_by_url: 0,\n\n  apply_prepared: 0,\n  consider_prepared: 0,\n\n  total_prepared: 0\n};\n\n// ======================================================\n// 1. TEXT NORMALIZATION\n// ======================================================\n\nfunction cleanText(value) {\n  if (value === null || value === undefined) {\n    return '';\n  }\n\n  if (Array.isArray(value)) {\n    return value\n      .map(cleanText)\n      .filter(Boolean)\n      .join(' | ');\n  }\n\n  if (typeof value === 'object') {\n    return JSON.stringify(value);\n  }\n\n  return String(value).trim();\n}\n\n// ======================================================\n// 2. URL NORMALIZATION\n//\n// Remove tracking parameters only.\n// Preserve functional parameters such as:\n// gh_jid, jobId, postingId and URL fragments.\n// ======================================================\n\nfunction normalizeUrl(value) {\n  const url = cleanText(value);\n\n  if (\n    !/^https?:\\/\\/[^/\\s?#]+/i.test(url) ||\n    /\\s/.test(url)\n  ) {\n    return '';\n  }\n\n  const hashIndex = url.indexOf('#');\n\n  const fragment = hashIndex >= 0\n    ? url.slice(hashIndex)\n    : '';\n\n  const base = hashIndex >= 0\n    ? url.slice(0, hashIndex)\n    : url;\n\n  const queryIndex = base.indexOf('?');\n\n  let path = queryIndex >= 0\n    ? base.slice(0, queryIndex)\n    : base;\n\n  path = path\n    .replace(\n      /^https?:\\/\\/[^/]+/i,\n      match => match.toLowerCase()\n    )\n    .replace(/\\/+$/, '');\n\n  const query = queryIndex >= 0\n    ? base.slice(queryIndex + 1)\n    : '';\n\n  const parameters = query\n    .split('&')\n    .filter(Boolean)\n    .filter(parameter => {\n      const key = parameter\n        .split('=')[0]\n        .toLowerCase();\n\n      return !(\n        key.startsWith('utm_') ||\n        key === 'gclid' ||\n        key === 'fbclid' ||\n        key === 'msclkid'\n      );\n    });\n\n  return path +\n    (parameters.length\n      ? '?' + parameters.join('&')\n      : '') +\n    fragment;\n}\n\n// ======================================================\n// 3. NUMBER AND DATE NORMALIZATION\n// ======================================================\n\nfunction cleanNumber(value) {\n  if (\n    value === null ||\n    value === undefined ||\n    value === ''\n  ) {\n    return null;\n  }\n\n  const number = Number(value);\n\n  return Number.isFinite(number)\n    ? number\n    : null;\n}\n\nfunction cleanDate(value, dateOnly = false) {\n  if (!value) return null;\n\n  const date = new Date(value);\n\n  if (Number.isNaN(date.getTime())) {\n    return null;\n  }\n\n  const iso = date.toISOString();\n\n  return dateOnly\n    ? iso.slice(0, 10)\n    : iso;\n}\n\n// ======================================================\n// 4. APPLICATION STATUS\n//\n// Recommendation and application status are separate.\n//\n// A new Consider recommendation does NOT mean\n// an application has been submitted.\n// ======================================================\n\nfunction cleanStatus(value) {\n  const status = cleanText(value);\n\n  const pendingAliases = [\n    '',\n    'pending',\n    'apply',\n    'consider',\n    'not applied'\n  ];\n\n  if (\n    pendingAliases.includes(status.toLowerCase())\n  ) {\n    return 'Pending';\n  }\n\n  const allowedStatuses = [\n    'Applied',\n    'Review',\n    'Interview',\n    'Offer',\n    'Rejected',\n    'Withdrawn'\n  ];\n\n  const matched = allowedStatuses.find(\n    option =>\n      option.toLowerCase() === status.toLowerCase()\n  );\n\n  if (!matched) {\n    throw new Error(\n      `Unrecognized application status: ${status}`\n    );\n  }\n\n  return matched;\n}\n\n// ======================================================\n// 5. INDEX EXISTING BASEROW RECORDS\n// ======================================================\n\nfor (const item of existingRows) {\n  const row = item.json || {};\n\n  const key = cleanText(row.record_key);\n  const url = normalizeUrl(row.job_url);\n\n  if (!key && !url) {\n    stats.baserow_empty_rows++;\n    continue;\n  }\n\n  stats.baserow_existing_rows++;\n\n  if (key) existingKeys.add(key);\n  if (url) existingUrls.add(url);\n}\n\n// ======================================================\n// 6. PREPARE NEW JOBS\n// ======================================================\n\nfunction prepareJobs(items, recommendation, cutoff) {\n  const category = recommendation.toLowerCase();\n\n  for (const item of items) {\n    const job = item.json || {};\n\n    // Ignore empty control items.\n    if (Object.keys(job).length === 0) {\n      continue;\n    }\n\n    stats[`${category}_received`]++;\n\n    const id = Number(job.id);\n\n    const title = cleanText(job.title);\n    const company = cleanText(job.company);\n\n    const jobUrl = cleanText(job.job_url);\n    const canonicalUrl = normalizeUrl(jobUrl);\n\n    // Validate persistent local row ID.\n    if (!Number.isSafeInteger(id) || id <= 0) {\n      stats.invalid_jobs++;\n\n      invalidJobs.push({\n        category,\n        id: job.id,\n        title,\n        company,\n        reason: 'Invalid local record ID'\n      });\n\n      continue;\n    }\n\n    // Permanent historical cutoff.\n    if (id <= cutoff) {\n      stats[`historical_${category}_skipped`]++;\n      continue;\n    }\n\n    // Validate basic job information.\n    if (!title || !company || !canonicalUrl) {\n      stats.invalid_jobs++;\n\n      invalidJobs.push({\n        category,\n        id,\n        title,\n        company,\n        reason: 'Missing title, company or valid URL'\n      });\n\n      continue;\n    }\n\n    const recordKey = `${category}:${id}`;\n\n    // Persistent identity check.\n    if (existingKeys.has(recordKey)) {\n      stats.duplicates_by_key++;\n      continue;\n    }\n\n    // Cross-category URL duplicate check.\n    if (existingUrls.has(canonicalUrl)) {\n      stats.duplicates_by_url++;\n      continue;\n    }\n\n    const appliedStatus = cleanStatus(job.applied);\n\n    // Prepare Baserow record.\n    output.push({\n      json: {\n        title,\n        company,\n\n        salary: cleanText(job.salary),\n        location: cleanText(job.location),\n\n        match_score: cleanNumber(job.match_score),\n\n        recommendation,\n\n        applied: appliedStatus,\n\n        job_url: jobUrl,\n\n        strengths: cleanText(job.strengths),\n        gaps: cleanText(job.gaps),\n        cover_letter: cleanText(job.cover_letter),\n\n        source: cleanText(job.source),\n\n        requisition_id:\n          cleanText(job.requisition_id),\n\n        date_added:\n          cleanDate(job.date_added) ||\n          cleanDate(job.createdAt),\n\n        applied_date:\n          appliedStatus === 'Pending'\n            ? null\n            : cleanDate(job.applied_date, true),\n\n        notes: cleanText(job.notes),\n\n        record_key: recordKey\n      }\n    });\n\n    // Prevent duplicates within this execution.\n    existingKeys.add(recordKey);\n    existingUrls.add(canonicalUrl);\n\n    stats[`${category}_prepared`]++;\n  }\n}\n\n// ======================================================\n// 7. PROCESS BOTH CATEGORIES\n//\n// Apply takes precedence if the same new job\n// occurs in both categories during this execution.\n// ======================================================\n\nprepareJobs(\n  applyJobs,\n  'Apply',\n  CONFIG.apply_cutoff_id\n);\n\nprepareJobs(\n  considerJobs,\n  'Consider',\n  CONFIG.consider_cutoff_id\n);\n\n// ======================================================\n// 8. EXECUTION SUMMARY\n// ======================================================\n\nstats.total_prepared = output.length;\n\nconsole.log(\n  '=== COETL DELIVERY SUMMARY ===',\n  JSON.stringify(stats, null, 2)\n);\n\nif (invalidJobs.length > 0) {\n  console.log(\n    '=== INVALID DELIVERY RECORDS ===',\n    JSON.stringify(invalidJobs, null, 2)\n  );\n}\n\nconsole.log(\n  '=== NEW JOBS FOR BASEROW ===',\n  JSON.stringify(\n    output.map(item => ({\n      title: item.json.title,\n      company: item.json.company,\n      match_score: item.json.match_score,\n      recommendation: item.json.recommendation,\n      record_key: item.json.record_key\n    })),\n    null,\n    2\n  )\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        432,
+        -16
+      ],
+      "id": "e85550b5-0668-4d87-8345-d0231b3abd9d",
+      "name": "Prepare New Jobs"
+    },
+    {
+      "parameters": {
+        "authentication": "databaseToken",
+        "operation": "create",
+        "tableId": 0,
+        "dataToSend": "autoMapInputData"
+      },
+      "type": "n8n-nodes-base.baserow",
+      "typeVersion": 1.1,
+      "position": [
+        608,
+        -16
+      ],
+      "id": "5fa248f5-bfab-45e6-aa7b-c3d952797bf1",
+      "name": "Baserow Insert"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Consider"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "condition": "gt",
+              "keyValue": "0"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        80,
+        -16
+      ],
+      "id": "516b65ec-07f5-4a0c-8cf8-59106e302d44",
+      "name": "Get Consider",
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Apply"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "condition": "gt",
+              "keyValue": "0"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -80,
+        -16
+      ],
+      "id": "1d8d4695-a057-4203-9b81-9094bad29227",
+      "name": "Get Apply",
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -240,
+        -112
+      ],
+      "id": "36e1b3d6-de2a-4b8f-85a1-d6e293908aa9",
+      "name": "Schedule Trigger"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Get Apply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Baserow Jobs": {
+      "main": [
+        [
+          {
+            "node": "Prepare New Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare New Jobs": {
+      "main": [
+        [
+          {
+            "node": "Baserow Insert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Apply": {
+      "main": [
+        [
+          {
+            "node": "Get Consider",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Consider": {
+      "main": [
+        [
+          {
+            "node": "Get Baserow Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get Apply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "nodeGroups": [],
+  "tags": []
+}

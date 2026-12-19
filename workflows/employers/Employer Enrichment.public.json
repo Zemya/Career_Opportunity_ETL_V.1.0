@@ -1,0 +1,537 @@
+{
+  "name": "Employer Enrichment",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// COETL — PARSE CAREERS\n// Employer website, directory and ATS discovery.\n// ======================================================\n\nconst items = $input.all();\nconst output = [];\n\nconst checkedAt = new Date().toISOString();\n\nconst stats = {\n  received: items.length,\n  successful_fetches: 0,\n  failed_fetches: 0,\n  redirects: 0,\n  websites_discovered: 0,\n  careers_discovered: 0,\n  ats_detected: 0,\n  api_urls_generated: 0,\n  unsupported_ats: 0,\n  ambiguous_ats: 0,\n  unresolved: 0,\n  platforms: {}\n};\n\n// ======================================================\n// 1. HELPERS\n// ======================================================\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction decodeHtml(value) {\n\n  return clean(value)\n    .replace(/&amp;/gi, '&')\n    .replace(/&quot;/gi, '\"')\n    .replace(/&#39;|&#x27;|&apos;/gi, \"'\")\n    .replace(/&nbsp;/gi, ' ')\n    .replace(/&lt;/gi, '<')\n    .replace(/&gt;/gi, '>');\n\n}\n\nfunction cleanText(value) {\n\n  return decodeHtml(value)\n    .replace(/<[^>]*>/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n\n}\n\nfunction asNumber(value) {\n\n  if (value == null || clean(value) === '') {\n    return null;\n  }\n\n  const number = Number(value);\n\n  return Number.isFinite(number)\n    ? number\n    : null;\n\n}\n\nfunction asDate(value) {\n\n  if (!value) return null;\n\n  const date = new Date(value);\n\n  return Number.isFinite(date.getTime())\n    ? date.toISOString()\n    : null;\n\n}\n\n// ======================================================\n// 2. URL VALIDATION AND RESOLUTION\n// ======================================================\n\nfunction publicUrl(value) {\n\n  let url = decodeHtml(value).split('#')[0];\n\n  const match = url.match(\n    /^https?:\\/\\/([a-z0-9.-]+)(?:[/?#]|$)/i\n  );\n\n  if (!match) return '';\n\n  const host = match[1].toLowerCase();\n\n  if (\n    !host.includes('.') ||\n    /^\\d+(?:\\.\\d+)+$/.test(host) ||\n    !/[a-z]{2,}$/i.test(host) ||\n    /(?:^|\\.)(?:localhost|local|internal|test|invalid)$/\n      .test(host)\n  ) {\n    return '';\n  }\n\n  if (/[\\s\\\\]/.test(url)) return '';\n\n  return url;\n\n}\n\nfunction resolveUrl(value, base) {\n\n  const href = decodeHtml(value);\n\n  if (!href || href.startsWith('#')) return '';\n\n  if (/^https?:\\/\\//i.test(href)) {\n    return publicUrl(href);\n  }\n\n  const origin = base.match(\n    /^https?:\\/\\/[^/?#]+/i\n  )?.[0];\n\n  if (!origin) return '';\n\n  if (href.startsWith('//')) {\n\n    const scheme = base.startsWith('https:')\n      ? 'https:'\n      : 'http:';\n\n    return publicUrl(scheme + href);\n\n  }\n\n  if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {\n    return '';\n  }\n\n  if (href.startsWith('/')) {\n    return publicUrl(origin + href);\n  }\n\n  const basePath =\n    base.split(/[?#]/)[0]\n      .slice(origin.length) || '/';\n\n  const directory = basePath.endsWith('/')\n    ? basePath\n    : basePath.replace(/[^/]*$/, '');\n\n  const parts = (directory + href).split('/');\n\n  const resolved = [];\n\n  for (const part of parts) {\n\n    if (part === '..') {\n      resolved.pop();\n    } else if (part && part !== '.') {\n      resolved.push(part);\n    }\n\n  }\n\n  return publicUrl(\n    origin + '/' + resolved.join('/')\n  );\n\n}\n\nfunction hostOf(url) {\n\n  return clean(url)\n    .match(/^https?:\\/\\/([^/?#]+)/i)?.[1]\n    ?.toLowerCase()\n    .replace(/^www\\./, '') || '';\n\n}\n\n// ======================================================\n// 3. RECRUITMENT PLATFORM DETECTION\n// ======================================================\n\nfunction detectATS(url) {\n\n  const rules = [\n\n    ['Greenhouse EU',\n      /^https?:\\/\\/(?:boards|job-boards)\\.eu\\.greenhouse\\.io\\/([^/?#]+)/i],\n\n    ['Greenhouse',\n      /^https?:\\/\\/(?:boards|job-boards)\\.greenhouse\\.io\\/([^/?#]+)/i],\n\n    ['Lever EU',\n      /^https?:\\/\\/jobs\\.eu\\.lever\\.co\\/([^/?#]+)/i],\n\n    ['Lever',\n      /^https?:\\/\\/jobs\\.lever\\.co\\/([^/?#]+)/i],\n\n    ['Ashby',\n      /^https?:\\/\\/jobs\\.ashbyhq\\.com\\/([^/?#]+)/i],\n\n    ['Workable',\n      /^https?:\\/\\/apply\\.workable\\.com\\/([^/?#]+)/i],\n\n    ['BambooHR',\n      /^https?:\\/\\/([a-z0-9-]+)\\.bamboohr\\.com(?:[/?#]|$)/i],\n\n    ['Rippling',\n      /^https?:\\/\\/ats\\.rippling\\.com\\/([^/?#]+)/i],\n\n    ['Workday',\n      /^https?:\\/\\/([a-z0-9-]+)(?:\\.wd\\d+)?\\.myworkdayjobs\\.com(?:[/?#]|$)/i],\n\n    ['SmartRecruiters',\n      /^https?:\\/\\/(?:jobs|careers)\\.smartrecruiters\\.com\\/([^/?#]+)/i],\n\n    ['iCIMS',\n      /^https?:\\/\\/([a-z0-9-]+)\\.icims\\.com(?:[/?#]|$)/i],\n\n    ['Jobvite',\n      /^https?:\\/\\/jobs\\.jobvite\\.com\\/([^/?#]+)/i],\n\n    ['Recruitee',\n      /^https?:\\/\\/([a-z0-9-]+)\\.recruitee\\.com(?:[/?#]|$)/i],\n\n    ['JazzHR',\n      /^https?:\\/\\/([a-z0-9-]+)\\.applytojob\\.com(?:[/?#]|$)/i],\n\n    ['Teamtailor',\n      /^https?:\\/\\/([a-z0-9-]+)\\.teamtailor\\.com(?:[/?#]|$)/i],\n\n    ['Personio',\n      /^https?:\\/\\/([a-z0-9-]+)\\.jobs\\.personio\\.(?:de|com)(?:[/?#]|$)/i],\n\n    ['Pinpoint',\n      /^https?:\\/\\/([a-z0-9-]+)\\.pinpointhq\\.com(?:[/?#]|$)/i],\n\n    ['Comeet',\n      /^https?:\\/\\/(?:www\\.)?comeet\\.com\\/jobs\\/([^/?#]+)/i],\n\n    ['Collage',\n      /^https?:\\/\\/secure\\.collage\\.co\\/jobs\\/([^/?#]+)/i],\n\n    ['HiBob',\n      /^https?:\\/\\/([a-z0-9-]+)\\.careers\\.hibob\\.com(?:[/?#]|$)/i],\n\n    ['ApplyToJobs',\n      /^https?:\\/\\/([a-z0-9-]+)\\.applytojobs\\.ca(?:[/?#]|$)/i],\n\n    ['Gem',\n      /^https?:\\/\\/jobs\\.gem\\.com\\/([^/?#]+)/i],\n\n    ['Y Combinator',\n      /^https?:\\/\\/(?:www\\.)?ycombinator\\.com\\/companies\\/([^/?#]+)\\/jobs(?:[/?#]|$)/i],\n\n    ['Dayforce',\n      /^https?:\\/\\/jobs\\.dayforcehcm\\.com\\/([^/?#]+)/i],\n\n    ['Breezy HR',\n      /^https?:\\/\\/([a-z0-9-]+)\\.breezy\\.hr(?:[/?#]|$)/i],\n\n    ['JOIN',\n      /^https?:\\/\\/(?:www\\.)?join\\.com\\/companies\\/([^/?#]+)/i],\n\n    ['Homerun',\n      /^https?:\\/\\/([a-z0-9-]+)\\.homerun\\.co(?:[/?#]|$)/i]\n\n  ];\n\n  for (const [type, pattern] of rules) {\n\n    const match = clean(url).match(pattern);\n\n    if (!match) continue;\n\n    let token;\n\n    try {\n      token = decodeURIComponent(match[1]);\n    } catch {\n      continue;\n    }\n\n    if (!/^[a-z0-9][a-z0-9._-]*$/i.test(token)) {\n      continue;\n    }\n\n    return {\n      type,\n      token,\n      url\n    };\n\n  }\n\n  return null;\n\n}\n\n// ======================================================\n// 4. GENERATE EXISTING ATS API ENDPOINTS\n// ======================================================\n\nfunction buildApiUrl(type, token) {\n\n  if (\n    !token ||\n    !/^[a-z0-9][a-z0-9._-]*$/i.test(token)\n  ) {\n    return '';\n  }\n\n  const t = encodeURIComponent(token);\n\n  switch (type) {\n\n    case 'Greenhouse':\n      return `https://boards-api.greenhouse.io/v1/boards/${t}/jobs?content=true`;\n\n    case 'Lever':\n      return `https://api.lever.co/v0/postings/${t}?mode=json`;\n\n    case 'Ashby':\n      return `https://api.ashbyhq.com/posting-api/job-board/${t}?includeCompensation=true`;\n\n    case 'Workable':\n      return `https://www.workable.com/api/accounts/${t}?details=true`;\n\n    case 'BambooHR':\n      return `https://${t}.bamboohr.com/careers/list`;\n\n    case 'Rippling':\n      return `https://api.rippling.com/platform/api/ats/v2/board/${t}/jobs?groupJobsByLocation=true&page=0&pageSize=1000`;\n\n    default:\n      return '';\n\n  }\n\n}\n\n// ======================================================\n// 5. EXTRACT WEBSITE AND CAREERS LINKS\n// ======================================================\n\nfunction extractLinks(html, base, stage) {\n\n  const result = {\n    website: '',\n    careers: [],\n    ats: []\n  };\n\n  // Avoid interpreting embedded script content\n  // as actual webpage navigation.\n\n  const content = html\n    .replace(/<script\\b[^>]*>[\\s\\S]*?<\\/script>/gi, '')\n    .replace(/<style\\b[^>]*>[\\s\\S]*?<\\/style>/gi, '');\n\n  const anchors = content.matchAll(\n    /<a\\b([^>]*)>([\\s\\S]*?)<\\/a>/gi\n  );\n\n  for (const match of anchors) {\n\n    const href = match[1].match(\n      /\\bhref\\s*=\\s*([\"'])(.*?)\\1/i\n    )?.[2];\n\n    const url = resolveUrl(href || '', base);\n\n    if (!url) continue;\n\n    const label = cleanText(match[2]).toLowerCase();\n\n    const detected = detectATS(url);\n\n    const careerLabel =\n      /^(?:careers?|careers? page|jobs?|jobs page|career opportunities|job opportunities|view careers|view jobs|open positions|current openings|job openings|join our team|work with us|work at .+|view all jobs|see open roles)$/i\n        .test(label);\n\n    const careerPath =\n      /\\/(?:careers?|jobs|job-openings|vacancies|work-with-us|join-our-team)(?:[/?#]|$)/i\n        .test(url);\n\n    if (stage === 'directory_profile') {\n\n      if (\n        /^(website|visit website|official website)$/i.test(label) &&\n        hostOf(url) !== 'startupsnorth.ca'\n      ) {\n        result.website ||= url;\n      }\n\n      if (\n        careerLabel &&\n        hostOf(url) !== 'startupsnorth.ca'\n      ) {\n\n        result.careers.push(url);\n\n        if (detected) {\n          result.ats.push(detected);\n        }\n\n      }\n\n      continue;\n\n    }\n\n    if (careerLabel || (\n      careerPath &&\n      hostOf(url) === hostOf(base)\n    )) {\n\n      result.careers.push(url);\n\n    }\n\n    if (detected) {\n      result.ats.push(detected);\n    }\n\n  }\n\n  if (stage !== 'directory_profile') {\n\n    const frames = content.matchAll(\n      /<iframe\\b[^>]*\\bsrc\\s*=\\s*([\"'])(.*?)\\1/gi\n    );\n\n    for (const frame of frames) {\n\n      const url = resolveUrl(frame[2], base);\n\n      const detected = detectATS(url);\n\n      if (detected) {\n        result.ats.push(detected);\n      }\n\n    }\n\n  }\n\n  result.careers = [...new Set(result.careers)];\n\n  return result;\n\n}\n\n// ======================================================\n// 6. DIRECTORY VACANCY EVIDENCE\n// ======================================================\n\nfunction extractJobCount(html) {\n\n  const heading = html.match(\n    /Open Positions\\s*\\(([\\d,]+)\\)/i\n  );\n\n  if (heading) {\n    return Number(heading[1].replace(/,/g, ''));\n  }\n\n  const title = cleanText(\n    html.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i)?.[1]\n  );\n\n  const count = title.match(\n    /([\\d,]+)\\s+Open Positions?\\b/i\n  );\n\n  return count\n    ? Number(count[1].replace(/,/g, ''))\n    : null;\n\n}\n\n// ======================================================\n// 7. PROCESS EACH RESPONSE\n// ======================================================\n\nfor (let i = 0; i < items.length; i++) {\n\n  const response = items[i].json || {};\n\n  let original;\n\n  try {\n\n    original = $('Enrichment Queue')\n      .itemMatching(i).json;\n\n  } catch {\n\n    throw new Error(\n      'Unable to restore employer identity at item ' + i\n    );\n\n  }\n\n  if (!original.employer_key) {\n    throw new Error('Missing employer key');\n  }\n\n  const stage = original.enrichment_stage;\n\n  const target = publicUrl(original.target_url);\n\n  const statusCode = Number(\n    response.statusCode ?? response.status ?? 0\n  );\n\n  const html =\n    typeof response.data === 'string'\n      ? response.data\n      : typeof response.body === 'string'\n        ? response.body\n        : '';\n\n  let website = clean(original.website);\n  let careers = clean(original.careers_url);\n  let atsType = clean(original.ats_type);\n  let boardToken = clean(original.board_token);\n  let apiUrl = clean(original.api_url);\n\n  let directoryCount =\n    asNumber(original.directory_job_count);\n\n  let directoryChecked =\n    asDate(original.directory_count_checked);\n\n  let hiringSignal =\n    clean(original.hiring_signal) || 'unknown';\n\n  let retrieved = false;\n\n  let directATS = null;\n  let candidates = [];\n\n  // ====================================================\n  // 8. CONTROLLED REDIRECT HANDLING\n  // ====================================================\n\n  if (statusCode >= 300 && statusCode < 400) {\n\n    stats.redirects++;\n\n    const location =\n      response.headers?.location || '';\n\n    const redirect = resolveUrl(location, target);\n\n    if (redirect && stage !== 'directory_profile') {\n\n      const detected = detectATS(redirect);\n\n      if (stage === 'careers_page' && detected) {\n\n        directATS = detected;\n        careers = redirect;\n\n      } else if (\n        hostOf(redirect) === hostOf(target) &&\n        redirect !== target\n      ) {\n\n        if (stage === 'company_website') {\n          website = redirect;\n        }\n\n        if (stage === 'careers_page') {\n          careers = redirect;\n        }\n\n      }\n\n    }\n\n  }\n\n  // ====================================================\n  // 9. SUCCESSFUL HTML RETRIEVAL\n  // ====================================================\n\n  const validHtml =\n    !response.error &&\n    statusCode >= 200 &&\n    statusCode < 300 &&\n    /<(?:html|head|body)\\b/i.test(html) &&\n    !/<title[^>]*>\\s*(?:Just a moment|Access Denied|Forbidden)/i\n      .test(html);\n\n  if (validHtml) {\n\n    retrieved = true;\n\n    stats.successful_fetches++;\n\n    const links = extractLinks(html, target, stage);\n\n    if (stage === 'directory_profile') {\n\n      if (links.website && !website) {\n\n        website = links.website;\n        stats.websites_discovered++;\n\n      }\n\n      const observedCount = extractJobCount(html);\n\n      if (observedCount !== null) {\n\n        directoryCount = observedCount;\n        directoryChecked = checkedAt;\n\n        hiringSignal = observedCount > 0\n          ? 'roles_advertised'\n          : 'no_roles_listed';\n\n      }\n\n    }\n\n    if (\n      !careers &&\n      links.careers.length\n    ) {\n\n      careers = links.careers[0];\n\n      stats.careers_discovered++;\n\n    }\n\n    directATS =\n      stage === 'careers_page'\n        ? detectATS(target)\n        : null;\n\n    if (careers && !directATS) {\n      directATS = detectATS(careers);\n    }\n\n    candidates = links.ats;\n\n  } else if (\n    !(statusCode >= 300 && statusCode < 400)\n  ) {\n    stats.failed_fetches++;\n  }\n\n  // ====================================================\n  // 10. RESOLVE ATS EVIDENCE\n  // ====================================================\n\n  let detected = directATS;\n\n  if (!detected && candidates.length) {\n\n    const unique = new Map();\n\n    for (const candidate of candidates) {\n\n      const identity =\n        candidate.type.toLowerCase() + ':' +\n        candidate.token.toLowerCase();\n\n      unique.set(identity, candidate);\n\n    }\n\n    if (unique.size === 1) {\n\n      detected = [...unique.values()][0];\n\n    } else {\n\n      stats.ambiguous_ats++;\n\n    }\n\n  }\n\n  // Do not replace existing known ATS information\n  // with conflicting or uncertain evidence.\n\n  if (\n    detected &&\n    atsType &&\n    atsType.toLowerCase() !== 'unknown' &&\n    atsType.toLowerCase() !== detected.type.toLowerCase()\n  ) {\n\n    stats.ambiguous_ats++;\n    detected = null;\n\n  }\n\n  if (\n    detected &&\n    boardToken &&\n    boardToken.toLowerCase() !== detected.token.toLowerCase()\n  ) {\n\n    stats.ambiguous_ats++;\n    detected = null;\n\n  }\n\n  if (detected) {\n\n    atsType = detected.type;\n    boardToken = detected.token;\n\n    careers ||= detected.url;\n\n    const generatedApi =\n      buildApiUrl(atsType, boardToken);\n\n    if (generatedApi) {\n\n      if (!apiUrl) {\n\n        apiUrl = generatedApi;\n        stats.api_urls_generated++;\n\n      }\n\n    } else {\n\n      stats.unsupported_ats++;\n\n    }\n\n    stats.ats_detected++;\n\n    stats.platforms[atsType] =\n      (stats.platforms[atsType] || 0) + 1;\n\n  }\n\n  // ====================================================\n  // 11. DETERMINE ENRICHMENT STATUS\n  // ====================================================\n\n  let integrationStatus;\n\n  if (\n    atsType &&\n    atsType.toLowerCase() !== 'unknown' &&\n    boardToken\n  ) {\n\n    integrationStatus = 'ats_detected';\n\n  } else if (careers) {\n\n    atsType ||= 'Unknown';\n\n    integrationStatus = 'careers_url_discovered';\n\n    stats.unresolved++;\n\n  } else if (\n    !retrieved &&\n    stage === 'directory_profile'\n  ) {\n\n    integrationStatus = 'profile_retrieval_failed';\n\n    stats.unresolved++;\n\n  } else {\n\n    integrationStatus = 'careers_url_missing';\n\n    stats.unresolved++;\n\n  }\n\n  // ====================================================\n  // 12. PREPARE TARGETED REGISTRY UPDATE\n  // Never overwrite ingestion metrics or activity status.\n  // ====================================================\n\n  output.push({\n\n    json: {\n\n      employer_key: original.employer_key,\n\n      website,\n      careers_url: careers,\n\n      ats_type: atsType,\n      board_token: boardToken,\n      api_url: apiUrl,\n\n      directory_job_count: directoryCount,\n      directory_count_checked: directoryChecked,\n\n      hiring_signal: hiringSignal,\n\n      profile_checked_at: checkedAt,\n\n      integration_status: integrationStatus\n\n    },\n\n    pairedItem: {\n      item: i\n    }\n\n  });\n\n  console.log(\n\n    'EMPLOYER ENRICHMENT:',\n\n    JSON.stringify({\n\n      company: original.company,\n      stage,\n      status_code: statusCode,\n      website,\n      careers_url: careers,\n      ats_type: atsType,\n      board_token: boardToken,\n      api_url: apiUrl,\n      integration_status: integrationStatus\n\n    })\n\n  );\n\n}\n\n// ======================================================\n// 13. COMPLETENESS CHECK\n// ======================================================\n\nif (output.length !== items.length) {\n\n  throw new Error(\n    'Employer response reconciliation failed'\n  );\n\n}\n\n// ======================================================\n// 14. EXECUTION REPORT\n// ======================================================\n\nconsole.log(\n\n  '=== CAREER ENRICHMENT SUMMARY ===',\n\n  JSON.stringify(stats, null, 2)\n\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        800,
+        0
+      ],
+      "id": "9345b98a-d71e-4507-87e9-4e33201115af",
+      "name": "Career URL Parse"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        32,
+        0
+      ],
+      "id": "fed02e5d-a3ee-43fd-bede-322cca90cfe2",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Employer ATS Registry"
+        },
+        "matchType": "allConditions",
+        "returnAll": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        224,
+        0
+      ],
+      "id": "fe3971de-7d10-4363-92ed-b1a26d407d8a",
+      "name": "Get"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        32,
+        -144
+      ],
+      "id": "acf44bd8-5cad-44f6-9113-15e3a6b92068",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================\n// COETL — EMPLOYER ENRICHMENT QUEUE\n// Select unresolved employers for targeted investigation.\n// ======================================================\n\nconst items = $input.all();\n\nconst CONFIG = {\n  batchSize: 20,\n  retryCooldownHours: 24\n};\n\nconst SUPPORTED_ATS = new Set([\n  'greenhouse',\n  'lever',\n  'ashby',\n  'workable',\n  'bamboohr',\n  'rippling'\n]);\n\nconst stats = {\n  received: items.length,\n  inactive: 0,\n  invalid: 0,\n  duplicate_keys: 0,\n  already_integrated: 0,\n  unsupported_known_ats: 0,\n  retry_cooldown: 0,\n  missing_source: 0,\n  eligible: 0,\n  selected: 0,\n  remaining: 0,\n  directory_profile: 0,\n  company_website: 0,\n  careers_page: 0\n};\n\nconst eligible = [];\nconst missingSources = [];\nconst seen = new Set();\n\nconst cooldown =\n  CONFIG.retryCooldownHours * 60 * 60 * 1000;\n\nconst now = Date.now();\n\n// ======================================================\n// 1. HELPERS\n// ======================================================\n\nfunction clean(value) {\n  return String(value ?? '').trim();\n}\n\nfunction isTrue(value) {\n  return value === true ||\n    /^(true|yes|1)$/i.test(clean(value));\n}\n\nfunction numberOr(value, fallback) {\n\n  if (value == null || clean(value) === '') {\n    return fallback;\n  }\n\n  const number = Number(value);\n\n  return Number.isFinite(number)\n    ? number\n    : fallback;\n}\n\nfunction publicWebUrl(value) {\n\n  const url = clean(value);\n\n  const match = url.match(\n    /^https?:\\/\\/([a-z0-9.-]+)(?:[/?#]|$)/i\n  );\n\n  if (!match) return '';\n\n  const host = match[1].toLowerCase();\n\n  // Exclude literal IP addresses and obvious\n  // internal or non-public hostnames.\n\n  if (\n    !host.includes('.') ||\n    /^\\d+(?:\\.\\d+)+$/.test(host) ||\n    /(?:^|\\.)(?:localhost|local|internal|test|invalid)$/\n      .test(host)\n  ) {\n    return '';\n  }\n\n  if (!/[a-z]{2,}$/i.test(host)) {\n    return '';\n  }\n\n  return url;\n}\n\nfunction directoryUrl(value) {\n\n  const url = clean(value);\n\n  return /^https:\\/\\/startupsnorth\\.ca\\/companies\\/[a-z0-9-]+\\/?$/i\n    .test(url)\n      ? url\n      : '';\n}\n\n// ======================================================\n// 2. SELECT UNRESOLVED EMPLOYERS\n// ======================================================\n\nfor (let i = 0; i < items.length; i++) {\n\n  const j = items[i].json || {};\n\n  const key = clean(j.employer_key);\n\n  if (!key || !clean(j.company)) {\n    stats.invalid++;\n    continue;\n  }\n\n  if (seen.has(key.toLowerCase())) {\n    stats.duplicate_keys++;\n    continue;\n  }\n\n  seen.add(key.toLowerCase());\n\n  if (!isTrue(j.active)) {\n    stats.inactive++;\n    continue;\n  }\n\n  const ats = clean(j.ats_type).toLowerCase();\n\n  const status =\n    clean(j.integration_status).toLowerCase() ||\n    'pending';\n\n  const boardToken = clean(j.board_token);\n  const apiUrl = publicWebUrl(j.api_url);\n\n  const website = publicWebUrl(j.website);\n  const careers = publicWebUrl(j.careers_url);\n  const directory = directoryUrl(j.discovery_url);\n\n  // Protect operational ATS integrations.\n\n  if (\n    SUPPORTED_ATS.has(ats) &&\n    boardToken &&\n    apiUrl\n  ) {\n    stats.already_integrated++;\n    continue;\n  }\n\n  // Identified platforms without an existing worker\n  // will be handled by separate ATS integrations.\n\n  if (\n    ats &&\n    ats !== 'unknown' &&\n    !SUPPORTED_ATS.has(ats)\n  ) {\n    stats.unsupported_known_ats++;\n    continue;\n  }\n\n  const checked = Date.parse(\n    j.profile_checked_at || ''\n  );\n\n  if (\n    Number.isFinite(checked) &&\n    now - checked < cooldown\n  ) {\n    stats.retry_cooldown++;\n    continue;\n  }\n\n  // ====================================================\n  // 3. DETERMINE INVESTIGATION PATH\n  // ====================================================\n\n  let stage = '';\n  let targetUrl = '';\n\n  if (\n    ['pending', 'profile_retrieval_failed']\n      .includes(status) &&\n    directory\n  ) {\n\n    stage = 'directory_profile';\n    targetUrl = directory;\n\n  } else if (careers) {\n\n    stage = 'careers_page';\n    targetUrl = careers;\n\n  } else if (website) {\n\n    stage = 'company_website';\n    targetUrl = website;\n\n  } else if (directory) {\n\n    stage = 'directory_profile';\n    targetUrl = directory;\n\n  } else {\n\n    stats.missing_source++;\n\n    missingSources.push({\n      employer_key: key,\n      company: j.company,\n      status\n    });\n\n    continue;\n  }\n\n  eligible.push({\n    json: {\n\n      ...j,\n\n      enrichment_stage: stage,\n      target_url: targetUrl\n\n    },\n\n    pairedItem: {\n      item: i\n    }\n  });\n}\n\n// ======================================================\n// 4. FAIR EMPLOYER ROTATION\n// Oldest checked first, then industry and region.\n// ======================================================\n\neligible.sort((a, b) => {\n\n  const x = a.json;\n  const y = b.json;\n\n  const xChecked =\n    Date.parse(x.profile_checked_at || '') || 0;\n\n  const yChecked =\n    Date.parse(y.profile_checked_at || '') || 0;\n\n  return (\n\n    xChecked - yChecked ||\n\n    numberOr(x.priority, 99) -\n    numberOr(y.priority, 99) ||\n\n    Number(isTrue(y.preferred_region)) -\n    Number(isTrue(x.preferred_region)) ||\n\n    numberOr(y.directory_job_count, 0) -\n    numberOr(x.directory_job_count, 0) ||\n\n    numberOr(x.discovery_rank, 9999) -\n    numberOr(y.discovery_rank, 9999) ||\n\n    clean(x.company).localeCompare(clean(y.company))\n\n  );\n});\n\n// ======================================================\n// 5. BALANCED INVESTIGATION BATCH\n// Rotate across available investigation paths.\n// ======================================================\n\nconst groups = {\n  directory_profile: [],\n  company_website: [],\n  careers_page: []\n};\n\nfor (const item of eligible) {\n\n  const stage = item.json.enrichment_stage;\n\n  groups[stage].push(item);\n}\n\nconst selected = [];\n\nwhile (selected.length < CONFIG.batchSize) {\n\n  let added = false;\n\n  for (const stage of Object.keys(groups)) {\n\n    if (selected.length >= CONFIG.batchSize) {\n      break;\n    }\n\n    if (!groups[stage].length) {\n      continue;\n    }\n\n    selected.push(groups[stage].shift());\n\n    stats[stage]++;\n    added = true;\n  }\n\n  if (!added) break;\n}\n\n// ======================================================\n// 6. EXECUTION REPORT\n// ======================================================\n\nstats.eligible = eligible.length;\nstats.selected = selected.length;\nstats.remaining = eligible.length - selected.length;\n\nconsole.log(\n  '=== EMPLOYER ENRICHMENT QUEUE ===',\n  JSON.stringify(stats, null, 2)\n);\n\nconsole.log(\n  '=== SELECTED EMPLOYERS ===',\n  JSON.stringify(\n    selected.map(item => ({\n      company: item.json.company,\n      priority: item.json.priority,\n      province: item.json.province,\n      stage: item.json.enrichment_stage,\n      target_url: item.json.target_url,\n      previous_status: item.json.integration_status\n    })),\n    null,\n    2\n  )\n);\n\nconsole.log(\n  '=== EMPLOYERS REQUIRING ADDITIONAL DISCOVERY ===',\n  JSON.stringify(missingSources, null, 2)\n);\n\nreturn selected;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        416,
+        0
+      ],
+      "id": "f42b595f-5e63-4f86-84e2-799698291d1a",
+      "name": "Enrichment Queue"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.target_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0"
+            },
+            {
+              "name": "Accept",
+              "value": "text/html,application/xhtml+xml"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        608,
+        0
+      ],
+      "id": "279dfac4-5773-4dc1-9860-50dd5c92962b",
+      "name": "Fetch Page",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "Employer ATS Registry"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "employer_key",
+              "keyValue": "={{ $json.employer_key }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {
+            "preferred_region": false,
+            "active": false,
+            "website": "={{ $json.website }}",
+            "careers_url": "={{ $json.careers_url }}",
+            "ats_type": "={{ $json.ats_type }}",
+            "board_token": "={{ $json.board_token }}",
+            "api_url": "={{ $json.api_url }}",
+            "directory_job_count": "={{ $json.directory_job_count }}",
+            "directory_count_checked": "={{ $json.directory_count_checked }}",
+            "hiring_signal": "={{ $json.hiring_signal }}",
+            "profile_checked_at": "={{ $json.profile_checked_at }}",
+            "integration_status": "={{ $json.integration_status }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "employer_key",
+              "displayName": "employer_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "website",
+              "displayName": "website",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "careers_url",
+              "displayName": "careers_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "industry",
+              "displayName": "industry",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "city",
+              "displayName": "city",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "province",
+              "displayName": "province",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "priority",
+              "displayName": "priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "preferred_region",
+              "displayName": "preferred_region",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "ats_type",
+              "displayName": "ats_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "board_token",
+              "displayName": "board_token",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "api_url",
+              "displayName": "api_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_source",
+              "displayName": "discovery_source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_url",
+              "displayName": "discovery_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_category",
+              "displayName": "discovery_category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_year",
+              "displayName": "discovery_year",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_score",
+              "displayName": "discovery_score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "discovery_rank",
+              "displayName": "discovery_rank",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "directory_job_count",
+              "displayName": "directory_job_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "directory_count_checked",
+              "displayName": "directory_count_checked",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "profile_checked_at",
+              "displayName": "profile_checked_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "hiring_signal",
+              "displayName": "hiring_signal",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "integration_status",
+              "displayName": "integration_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "last_checked",
+              "displayName": "last_checked",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "job_count",
+              "displayName": "job_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "consecutive_failures",
+              "displayName": "consecutive_failures",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        992,
+        0
+      ],
+      "id": "7d67bf6f-4963-4aa2-a19b-c2c640f96ed5",
+      "name": "Update Registry"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Career URL Parse": {
+      "main": [
+        [
+          {
+            "node": "Update Registry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get": {
+      "main": [
+        [
+          {
+            "node": "Enrichment Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Get",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enrichment Queue": {
+      "main": [
+        [
+          {
+            "node": "Fetch Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Page": {
+      "main": [
+        [
+          {
+            "node": "Career URL Parse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "nodeGroups": [],
+  "tags": []
+}

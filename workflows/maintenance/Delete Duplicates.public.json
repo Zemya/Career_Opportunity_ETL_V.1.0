@@ -1,0 +1,122 @@
+{
+  "name": "Delete Duplicates",
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "id": "b903f057-a82b-44c8-bd20-4315de779888",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "ATS Job Queue"
+        },
+        "returnAll": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        224,
+        0
+      ],
+      "id": "5608f7ae-8fb7-4845-8b3c-5650ad1f5b3f",
+      "name": "Get row(s)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst groups = new Map();\n\nconst stats = {\n  total_rows: items.length,\n  unique_jobs: 0,\n  missing_job_keys: 0,\n  duplicate_groups: 0,\n  protected_groups: 0,\n  duplicates_to_remove: 0\n};\n\nconst output = [];\n\nfor (const item of items) {\n  const job = item.json;\n\n  const key = String(job.job_key || '').trim();\n\n  if (!key) {\n    stats.missing_job_keys++;\n    continue;\n  }\n\n  if (!groups.has(key)) {\n    groups.set(key, []);\n  }\n\n  groups.get(key).push(job);\n}\n\nstats.unique_jobs = groups.size;\n\nfor (const [key, jobs] of groups) {\n  if (jobs.length < 2) continue;\n\n  stats.duplicate_groups++;\n\n  // Protect jobs that have entered processing\n  // or contain different job information.\n  const protectedGroup = jobs.some(job =>\n    job.status !== 'pending' ||\n    Number(job.attempt_count ?? 0) !== 0 ||\n    Boolean(job.processed_at) ||\n    !Number.isInteger(Number(job.id)) ||\n    Number(job.id) <= 0\n  ) || new Set(\n    jobs.map(job => job.payload_json)\n  ).size !== 1;\n\n  if (protectedGroup) {\n    stats.protected_groups++;\n    continue;\n  }\n\n  // Preserve the original record.\n  jobs.sort((a, b) => Number(a.id) - Number(b.id));\n\n  const retained = jobs[0];\n\n  for (const duplicate of jobs.slice(1)) {\n    output.push({\n      json: {\n        duplicate_id: Number(duplicate.id),\n        retained_id: Number(retained.id),\n        job_key: key,\n        company: duplicate.company,\n        title: duplicate.title\n      }\n    });\n\n    stats.duplicates_to_remove++;\n  }\n}\n\nconsole.log(\n  '=== ATS QUEUE DUPLICATE AUDIT ===',\n  JSON.stringify(stats, null, 2)\n);\n\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ],
+      "id": "56b77170-977f-42b3-9182-9ef96b54b77a",
+      "name": "Identify Duplicates"
+    },
+    {
+      "parameters": {
+        "operation": "deleteRows",
+        "dataTableId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "ATS Job Queue"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyValue": "={{ $json.duplicate_id }}"
+            }
+          ]
+        },
+        "options": {
+          "dryRun": false
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        672,
+        0
+      ],
+      "id": "220ccc4a-7fca-44a3-a61f-e5274edcdec5",
+      "name": "Delete row(s)"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Get row(s)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get row(s)": {
+      "main": [
+        [
+          {
+            "node": "Identify Duplicates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Identify Duplicates": {
+      "main": [
+        [
+          {
+            "node": "Delete row(s)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "nodeGroups": [],
+  "tags": []
+}
